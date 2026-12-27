@@ -1,4 +1,9 @@
 # FLOPOS
+
+<p align="center">
+  <img src="docs/images/flopos-floppy.png" alt="The FLOPOS 2.0 floppy disk, Disk 1 of 1" width="420">
+</p>
+
 The Cyberdelic OS that fits on a 1.44MB floppy. Built with AI and rigorously tested on a Toshiba Satellite Pro 430CDT by me, a real mensch.
 
 ## What it runs on
