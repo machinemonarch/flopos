@@ -34,6 +34,7 @@
 #define PAGE_SCRIPTS (640 * 1024)
 #define MAX_SCRIPTS  16
 #define CSS_MAX      (64 * 1024)
+#define PAST_MAX     (192u * 1024)      /* of an answer longer than is kept: this much more is read past to keep its connection */
 #define CSS_PAGE     (200 * 1024)
 #define LOAD_MS      2000                /* each script, as the page loads  */
 #define LOAD_PER_KB  60                  /* and this much more for each KB of it: a */
@@ -49,6 +50,7 @@ int g_dom_dirty;
 static char  s_host[64];                 /* the page's site                 */
 static int   s_on;                       /* scripts allowed here            */
 static int   s_room;                     /* the room is open and set up     */
+static int   s_waits;                    /* not started: a big song plays from its memory (room_start) */
 static int   s_count, s_ran, s_other, s_big, s_failed, s_textmade;
 static char  s_note[160];
 static char  s_fail[120];
@@ -96,11 +98,20 @@ static int lower_has(const char *s, const char *w)
 
 /* What is being fetched, on the bottom line while it comes. */
 static Page *s_pg;
+/* Esc on any fetch of a page stops the whole page: no more styles,
+ * scripts or fetches until the next page. */
+static int s_halt;
+static int halted(void)
+{
+    if (web_stopped()) s_halt = 1;
+    return s_halt;
+}
+
 static void note_loading(const char *what)
 {
     if (!s_pg) return;
     fmt_str(s_pg->note, sizeof s_pg->note, "fetching %s...", what);
-    s_pg->note_col = C_DIM;
+    s_pg->note_col = C_BUSY;
     if (s_pg->progress) s_pg->progress();
 }
 
@@ -197,6 +208,9 @@ static char s_origin[80], s_extra[160];
  * headers, for Response.headers (another site's: only those any page may
  * read). */
 static int  s_chunked, s_paused, s_carry_n, s_carry_at;
+/* The answer left open: how to tell where it ends, so a connection to be
+ * kept is kept at its exact end (web_more). */
+static struct { int ka, has_len, chunked, stays, ended, over; u32 clen, came; Chunk ch; } s_mo;
 /* A body sent in pieces (XMLHttpRequest's uploads): web_get writes the
  * head and what it has, says -2, and leaves the line open (s_up_open); the
  * room's pieces follow (D_SENDMORE), then D_SENDDONE reads the answer
@@ -211,15 +225,19 @@ static int  head_safe(const char *ln);
 static void web_end(void);
 #define FETCH_PIECE 60000                 /* a fetch's body a door answer at most: the door holds 64 KB */
 static char s_acao[96], s_acam[96];      /* Access-Control-Allow-Origin, -Methods */
+static int  s_whole;                     /* set: an answer that says it is longer than cap is not read at all */
 
+#pragma GCC push_options
+#pragma GCC optimize("Os")       /* small over fast: the network is the wait, not this */
 int web_get(const char *url, const char *method, const u8 *body, int blen, const char *btype,
             char *out, int cap, int *status, char *ctype, int ccap)
 {
     u8 *buf = s_wbuf;
     char req[PAGE_HREF_MAX + 600];
-    static char ck[JAR_HEADER];          /* the site's cookies, all of them, as its pages get them */
+    char *ck = web_jar;                  /* the site's cookies, all of them, as its pages get them */
     Url u;
     int n, i, state = 0, got = 0, hops;
+    int ka = 0, reused = 0, again = 0;   /* the connection is kept after; it is the kept one; dialled again once */
     char loc[PAGE_HREF_MAX], where[PAGE_HREF_MAX + 16];
     *status = 0;
     if (ctype && ccap) ctype[0] = 0;
@@ -228,23 +246,37 @@ int web_get(const char *url, const char *method, const u8 *body, int blen, const
     for (hops = 0; hops < 3; hops++) {
         static char head[8192];          /* room for a long Set-Cookie (web.c's HEAD_LINE) */
         Head hd = { 0, 0, 0, 0 };
+        Chunk ch = { 0, 0, 0, 0, 0 };
+        u32 clen = 0, came = 0;          /* the answer's length if it says, and how much of it came */
+        int has_len = 0, chunked = 0, stays = 0, ended = 0, over = 0, any = 0;
+        u32 past_at = 0;                 /* when what is kept was full, the rest still coming */
         if (!url_parse(where, &u)) return -1;
         s_acao[0] = s_acam[0] = 0;
         if (!s_resume) {
             u32 total = s_up_total > (u32)blen ? s_up_total : (u32)blen;
             web_end();                               /* a stream left open: ended */
-            web_check_for(u.host);
-            if (!A->conn_open(u.host, u.port, u.secure, 0)) return -1;
+            /* A plain GET -- a style sheet, a script, a picture, a script's
+             * own fetch, to its site or another -- goes down the connection
+             * left open to that server and leaves it open for the next
+             * (web.c, "one connection kept": one that carried cookies is
+             * never used for one that carries none, or the other way round).
+             * Anything sent gets its own and hangs up after. */
+            ka = !total && !(body && blen > 0) &&
+                 (!method || !method[0] || !lower_cmp(method, "GET"));
+            reused = web_conn(&u, s_anon || s_cross, !ka || again, 0);
+            if (!reused) return -1;
+            reused = reused == 2;
             ck[0] = 0;
-            if (s_cross) fmt_str(ck, sizeof ck, "Origin: %s\r\n%s", s_origin, s_extra);
-            else if (!s_anon) cookie_header(&u, ck, sizeof ck);
+            if (s_cross) fmt_str(ck, JAR_HEADER, "Origin: %s\r\n%s", s_origin, s_extra);
+            else if (!s_anon) cookie_header(&u, ck, JAR_HEADER);
             if (body && blen >= 0 && method && method[0] == 'P')
                 fmt_str(req, sizeof req, "%s %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: " BROWZER_UA "\r\n"
                         "Content-Type: %s\r\nContent-Length: %u\r\nConnection: close\r\n",
                         method, u.path, u.host, A->os_version(), btype && btype[0] ? btype : "text/plain", total);
             else
-                fmt_str(req, sizeof req, "%s %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: " BROWZER_UA "\r\n"
-                        "Accept: */*\r\nConnection: close\r\n", method && method[0] ? method : "GET", u.path, u.host, A->os_version());
+                fmt_str(req, sizeof req, "%s %s HTTP/1.%c\r\nHost: %s\r\nUser-Agent: " BROWZER_UA "\r\n"
+                        "Accept: */*\r\nConnection: %s\r\n", method && method[0] ? method : "GET", u.path, ka ? '1' : '0',
+                        u.host, A->os_version(), ka ? "keep-alive" : "close");
             for (n = 0; req[n]; n++) { }
             A->conn_write((const u8 *)req, n);
             for (n = 0; ck[n]; n++) { }          /* the cookies (or where it comes from), however long, */
@@ -252,79 +284,130 @@ int web_get(const char *url, const char *method, const u8 *body, int blen, const
             A->conn_write((const u8 *)"\r\n", 2);   /* then the blank line that ends the head */
             if (body && blen > 0 && method && method[0] == 'P') A->conn_write(body, blen);
             if (total > (u32)blen && method && method[0] == 'P') { s_up_open = 1; return -2; }   /* the rest in pieces */
-        }
+        } else ka = reused = 0;
         s_resume = 0;
         state = 0; got = 0; loc[0] = 0;
         for (;;) {
-            n = A->conn_read(buf, sizeof s_wbuf, 15000);
+            u8 *p;
+            int m;
+            n = web_read(buf, sizeof s_wbuf, 15000);
             if (n <= 0) break;
-            for (i = 0; i < n; i++) {
-                if (!state) {
-                    if (head_byte(&hd, head, (int)sizeof head, buf[i])) {
-                        char *ln = head, *end;
-                        state = 1;
-                        for (end = ln; *end && *end != ' '; end++) { }
-                        while (*end == ' ') end++;
-                        while (*end >= '0' && *end <= '9') *status = *status * 10 + (*end++ - '0');
-                        s_rhead_n = 0;
-                        for (ln = head; *ln; ) {
-                            for (end = ln; *end && *end != '\n'; end++) { }
-                            if (ln != head && lower_cmp_n(ln, "set-cookie", 10) && (!s_cross || head_safe(ln)) &&
-                                s_rhead_n + (u32)(end - ln) + 1 < sizeof s_rhead) {
-                                char *c = ln;
-                                while (c < end && *c != '\r') s_rhead[s_rhead_n++] = *c++;
-                                s_rhead[s_rhead_n++] = '\n';
-                            }
-                            if (!lower_cmp_n(ln, "location:", 9)) {          /* never past a short line's end */
-                                char *v = ln + 9; int k = 0;
-                                while (*v == ' ') v++;
-                                while (v < end && *v != '\r' && k < PAGE_HREF_MAX - 1) loc[k++] = *v++;
-                                loc[k] = 0;
-                            } else if (!lower_cmp_n(ln, "set-cookie:", 11)) {
-                                char save = *end;
-                                *end = 0;
-                                if (!s_cross && !s_anon) cookie_set(&u, ln + 11);   /* another site's: not kept */
-                                *end = save;
-                            } else if (!lower_cmp_n(ln, "access-control-allow-", 21) && (end - ln) > 28) {
-                                char *v = ln + 21, *dst = 0;
-                                int k = 0;
-                                if (!lower_cmp_n(v, "origin:", 7)) { dst = s_acao; v += 7; }
-                                else if (!lower_cmp_n(v, "methods:", 8)) { dst = s_acam; v += 8; }
-                                if (dst) {
-                                    while (*v == ' ') v++;
-                                    while (v < end && *v != '\r' && k < 95) dst[k++] = *v++;
-                                    dst[k] = 0;
-                                }
-                            } else if (ctype && !lower_cmp_n(ln, "content-type:", 13)) {
-                                char *v = ln + 13; int k = 0;
-                                while (*v == ' ') v++;
-                                while (v < end && *v != '\r' && *v != ';' && k < ccap - 1) ctype[k++] = *v++;
-                                ctype[k] = 0;
-                            }
-                            ln = *end ? end + 1 : end;
-                        }
-                    }
+            any = 1;
+            for (i = 0; i < n && !state; i++) {
+                char *ln = head, *end;
+                int closes = 0;
+                if (!head_byte(&hd, head, (int)sizeof head, buf[i])) continue;
+                for (end = ln; *end && *end != ' '; end++) { }
+                while (*end == ' ') end++;
+                while (*end >= '0' && *end <= '9') *status = *status * 10 + (*end++ - '0');
+                if (*status >= 100 && *status < 200 && *status != 101) {   /* "go on": the answer follows */
+                    hd.len = hd.line = hd.skip = 0; hd.last = 0;
+                    *status = 0;
                     continue;
                 }
-                if (s_sink && *status == 200) {      /* the rest of this read, at once */
-                    if (!s_sink(buf + i, n - i)) { got = -1; break; }
-                    got += n - i;
-                    break;
-                }
-                if (!s_sink && got < cap) {
-                    out[got++] = (char)buf[i];
-                    if (got == cap && s_chunked && !(*status >= 300 && *status < 400)) {
-                        s_carry_n = n - i - 1;              /* full: the rest waits, the line stays open */
-                        s_carry_at = i + 1;
-                        s_paused = 1;
-                        return got;
+                state = 1;
+                s_rhead_n = 0;
+                for (ln = head; *ln; ) {
+                    for (end = ln; *end && *end != '\n'; end++) { }
+                    if (ln != head && lower_cmp_n(ln, "set-cookie", 10) && (!s_cross || head_safe(ln)) &&
+                        s_rhead_n + (u32)(end - ln) + 1 < sizeof s_rhead) {
+                        char *c = ln;
+                        while (c < end && *c != '\r') s_rhead[s_rhead_n++] = *c++;
+                        s_rhead[s_rhead_n++] = '\n';
                     }
+                    if (!lower_cmp_n(ln, "location:", 9)) {          /* never past a short line's end */
+                        char *v = ln + 9; int k = 0;
+                        while (*v == ' ') v++;
+                        while (v < end && *v != '\r' && k < PAGE_HREF_MAX - 1) loc[k++] = *v++;
+                        loc[k] = 0;
+                    } else if (!lower_cmp_n(ln, "set-cookie:", 11)) {
+                        char save = *end;
+                        *end = 0;
+                        if (!s_cross && !s_anon) cookie_set(&u, ln + 11);   /* another site's: not kept */
+                        *end = save;
+                    } else if (!lower_cmp_n(ln, "access-control-allow-", 21) && (end - ln) > 28) {
+                        char *v = ln + 21, *dst = 0;
+                        int k = 0;
+                        if (!lower_cmp_n(v, "origin:", 7)) { dst = s_acao; v += 7; }
+                        else if (!lower_cmp_n(v, "methods:", 8)) { dst = s_acam; v += 8; }
+                        if (dst) {
+                            while (*v == ' ') v++;
+                            while (v < end && *v != '\r' && k < 95) dst[k++] = *v++;
+                            dst[k] = 0;
+                        }
+                    } else if (ctype && !lower_cmp_n(ln, "content-type:", 13)) {
+                        char *v = ln + 13; int k = 0;
+                        while (*v == ' ') v++;
+                        while (v < end && *v != '\r' && *v != ';' && k < ccap - 1) ctype[k++] = *v++;
+                        ctype[k] = 0;
+                    } else if (!lower_cmp_n(ln, "content-length:", 15)) {   /* where the answer ends */
+                        char *v = ln + 15;
+                        while (*v == ' ') v++;
+                        for (clen = 0; *v >= '0' && *v <= '9'; v++) clen = clen * 10 + (u32)(*v - '0');
+                        has_len = 1;
+                    } else if (!lower_cmp_n(ln, "transfer-encoding:", 18)) {
+                        char *v = ln + 18;
+                        while (*v == ' ') v++;
+                        chunked = !lower_cmp_n(v, "chunked", 7);
+                    } else if (!lower_cmp_n(ln, "connection:", 11)) {
+                        char *v = ln + 11;
+                        while (*v == ' ') v++;
+                        closes = !lower_cmp_n(v, "close", 5);
+                    }
+                    ln = *end ? end + 1 : end;
                 }
+                if (chunked) has_len = 0;            /* the chunks say where it ends, not a length */
+                stays = ka && !closes && !lower_cmp_n(head, "HTTP/1.1", 8);
+                if (ka && (*status == 204 || *status == 304 || (has_len && !clen))) ended = 1;   /* no body to wait for */
             }
-            if (got < 0 || (!s_sink && got >= cap)) break;
+            if (!state) { main_pump(0); continue; }
+            if (s_whole && has_len && clen >= (u32)cap) { got = cap; break; }   /* too big to keep: not waited for */
+            p = buf + i; m = n - i;                  /* the body: what is left of this read */
+            if (ended) { over = m > 0; m = 0; }
+            else if (ka && chunked) { m = dechunk(&ch, p, m); ended = ch.done; over = ch.over; }
+            else if (ka && has_len && came + (u32)m >= clen) { over = came + (u32)m > clen; m = (int)(clen - came); ended = 1; }
+            came += (u32)m;
+            if (s_sink) {
+                if (*status == 200 && m) {
+                    if (!s_sink(p, m)) { got = -1; break; }
+                    got += m;
+                }
+            } else {
+                int k = m < cap - got ? m : cap - got;
+                memcpy(out + got, p, (u32)k);
+                got += k;
+                if (k && got == cap && s_chunked && !(*status >= 300 && *status < 400) && !(ended && k == m)) {
+                    s_carry_n = m - k;                      /* full: the rest waits, the line stays open */
+                    s_carry_at = (int)(p - buf) + k;
+                    s_paused = 1;
+                    s_mo.ka = ka; s_mo.has_len = has_len; s_mo.chunked = chunked; s_mo.ch = ch;   /* where it ends, for web_more */
+                    s_mo.clen = clen; s_mo.came = came; s_mo.stays = stays; s_mo.ended = ended; s_mo.over = over;
+                    return got;
+                }
+                /* Full.  A length that says the rest is short is read past, not
+                 * kept: the connection stays for the next request, where hanging up
+                 * here costs a new handshake (a big style sheet, then the small one). */
+                if (got >= cap && !(cap && ka && has_len && clen - came <= PAST_MAX)) break;
+                if (got >= cap && !past_at) past_at = A->ms() | 1;
+            }
+            if (ended) break;
             main_pump(0);
         }
-        A->conn_close();
+        if (reused && !any && !again && !web_stopped()) {   /* the kept connection had closed: once more, afresh */
+            web_conn_done(0);
+            A->wire("[web] the kept connection had closed; dialling again\n");
+            again = 1; hops--;
+            continue;
+        }
+        again = 0;
+        /* All of it came, to its exact end, and the server leaves the
+         * connection open: kept for the next.  Else hung up. */
+        web_conn_done(stays && ended && !over && got >= 0);
+        if (past_at && ended) {
+            char l[80];
+            fmt_str(l, sizeof l, "[web] %u KB more than is kept, read past in %u ms\n", (came - (u32)cap) >> 10, A->ms() - past_at);
+            A->wire(l);
+        }
         if (got < 0) return -1;
         if (*status >= 300 && *status < 400 && loc[0]) {
             /* a redirect: to the same site only */
@@ -342,8 +425,25 @@ int web_get(const char *url, const char *method, const u8 *body, int blen, const
     return -1;
 }
 
+/* A picture of the page at `page`.  One from another site than the page's
+ * is asked for with no cookies and keeps none, as that site's scripts
+ * are: a picture cannot follow anyone from site to site.  One that says
+ * it is cap bytes or more is not fetched: cap comes back at once. */
+int web_get_picture(const char *page, const char *url, char *out, int cap, int *status)
+{
+    Url pu, u;
+    int n;
+    s_anon = url_parse(page, &pu) && url_parse(url, &u) && !same_site(u.host, pu.host);
+    s_whole = 1;
+    n = web_get(url, "GET", 0, 0, 0, out, cap, status, 0, 0);
+    s_anon = s_whole = 0;
+    return n;
+}
+#pragma GCC pop_options
+
 /* The next piece of a fetch() answer left open (s_paused): what waited,
- * then more from the line, up to cap.  The line is closed at its end. */
+ * then more from the line, up to cap.  At the answer's end the line is
+ * kept for the next request if the server keeps it, else closed. */
 static int web_more(char *out, int cap)
 {
     int got = 0, n;
@@ -353,19 +453,26 @@ static int web_more(char *out, int cap)
         memcpy(out, s_wbuf + s_carry_at, (u32)got);
         s_carry_at += got; s_carry_n -= got;
     }
-    while (got < cap) {
-        n = A->conn_read((u8 *)out + got, cap - got, 15000);
-        if (n <= 0) { A->conn_close(); s_paused = 0; break; }
+    while (got < cap && !s_mo.ended) {
+        u8 *p = (u8 *)out + got;
+        n = A->conn_read(p, cap - got, 15000);
+        if (n <= 0) { A->conn_close(); s_paused = 0; return got; }
+        if (s_mo.ka && s_mo.chunked) { n = dechunk(&s_mo.ch, p, n); s_mo.ended = s_mo.ch.done; s_mo.over = s_mo.ch.over; }
+        else if (s_mo.ka && s_mo.has_len && s_mo.came + (u32)n >= s_mo.clen) {
+            s_mo.over = s_mo.came + (u32)n > s_mo.clen; n = (int)(s_mo.clen - s_mo.came); s_mo.ended = 1;
+        }
+        s_mo.came += (u32)n;
         got += n;
         main_pump(0);
     }
+    if (s_mo.ended && !s_carry_n) { s_paused = 0; web_conn_done(s_mo.stays && !s_mo.over); }
     return got;
 }
 
 /* A fetch left open, given up: by a new fetch, a new page, or a script's end. */
 static void web_end(void)
 {
-    if (s_paused || s_up_open) A->conn_close();
+    if (s_paused || s_up_open) { A->conn_close(); web_forget_kept(); }
     s_paused = 0; s_carry_n = 0; s_up_open = 0; s_up_total = 0;
 }
 
@@ -414,6 +521,7 @@ static int room_start(void)
     u8 c[6];
     union { u64 u; double d; } now;
     u32 i;
+    if (!media_room_free()) { s_waits = 1; return 0; }   /* a big song plays from the room's memory: the music stays (set_note) */
     if (!A->room_open()) {
         fmt_str(s_fail, sizeof s_fail, "the script room: %s", A->room_why());
         wire("no room: ", A->room_why());
@@ -493,6 +601,7 @@ static int feed_url(const char *url)
 {
     int st, got;
     Url u;
+    if (halted()) return -1;
     feed_start();
     if (s_feed_pre && !feed_bytes((const u8 *)s_feed_pre, (int)js_len(s_feed_pre))) return -1;
     s_sink = feed_bytes;
@@ -863,7 +972,7 @@ static void run_scripts(void)
 {
     u32 n;
     int guard = 0;
-    while ((n = next_script()) && guard++ < 200) {
+    while (!halted() && (n = next_script()) && guard++ < 200) {
         const char *src = dom_attr(n, "src"), *type = dom_attr(n, "type");
         g_node[n].flags |= NF_SCRIPT_DONE;
         if (type && !lower_cmp(type, "importmap") && !s_imap[0] && (!src || !src[0])) {   /* the page's import map */
@@ -977,6 +1086,7 @@ static void styles(void)
             if (!rel || !href || lower_cmp(rel, "stylesheet") || sheets >= 4 || total >= CSS_PAGE) continue;
             if (media && (lower_has(media, "print") || lower_has(media, "max-width"))) continue;
             if (!url_resolve(s_pg->url, href, url, sizeof url) || !url_parse(url, &u) || !same_site(u.host, s_host)) continue;
+            if (halted()) return;
             note_loading("the page's styles");
             len = web_get(url, "GET", 0, 0, 0, s_fetched, CSS_MAX, &st, 0, 0);
             if (len <= 0 || st != 200) continue;
@@ -986,6 +1096,12 @@ static void styles(void)
             sheets++;
         }
     }
+}
+
+static __attribute__((noinline)) int same_bytes(const char *a, const char *b, u32 n)
+{
+    while (n && *a == *b) { a++; b++; n--; }
+    return !n;
 }
 
 /* The fields as the reader typed them, into the tree, before a script
@@ -1002,6 +1118,9 @@ static void fields_to_tree(void)
             if (f->on) dom_set_attr(n, "checked", "", 0); else dom_del_attr(n, "checked");
         } else if (f->kind == FK_TEXT || f->kind == FK_PASSWORD || f->kind == FK_AREA || f->kind == FK_HIDDEN) {
             u32 at = g_pool_used, k;
+            if ((g_node[n].flags & NF_VALUE) && g_node[n].vlen == f->vlen &&   /* the same as last time: kept, not copied again */
+                same_bytes(g_pool + g_node[n].value, s_pg->pool + f->val, f->vlen))
+                continue;
             if (g_pool_used + f->vlen + 1 > DOM_POOL) continue;
             for (k = 0; k < f->vlen; k++) g_pool[g_pool_used++] = s_pg->pool[f->val + k];
             g_pool[g_pool_used++] = 0;
@@ -1060,6 +1179,7 @@ static void set_note(void)
         fmt_str(s_note, sizeof s_note, "%u script%s, none of them run. \1j\1 runs this site's.", (u32)s_count, s_count == 1 ? "" : "s");
         return;
     }
+    if (s_waits) { fmt_str(s_note, sizeof s_note, "Scripts wait while the big song plays. \1s\1 stops it, \1r\1 loads the page again."); return; }
     {
         char extra[120] = "";
         if (s_other) fmt_str(extra, sizeof extra, ", %u from another site without https not fetched", (u32)s_other);
@@ -1076,9 +1196,10 @@ void script_page(Page *pg, const Url *u)
     s_host[k] = 0;
     s_on = script_site_on(s_host);
     s_count = s_ran = s_other = s_big = s_failed = s_textmade = 0;
+    s_halt = 0;
     s_meter = 0; s_fetches = 0;
     s_nmod = 0; s_ndyn = 0; s_imap[0] = 0;
-    s_fail[0] = 0;
+    s_fail[0] = 0; s_waits = 0;
     s_go[0] = 0;
     s_next_timer = 0;
     g_dom_dirty = 0;
@@ -1116,12 +1237,46 @@ void script_page(Page *pg, const Url *u)
     }
 }
 
+/* A page drawn again from what was kept (a tab come back): its scripts
+ * are not run again, and the last page's stop. */
+void script_none(void)
+{
+    s_on = 0;
+    s_count = s_ran = s_other = s_big = s_failed = s_textmade = 0;
+    s_halt = 0;
+    s_next_timer = 0;
+    s_go[0] = 0;
+    s_fail[0] = 0;
+    g_dom_dirty = 0;
+}
+
+/* The same page laid out by its styles again, as when it came, with
+ * nothing run: after web_replay has built its tree. */
+void script_restyle(Page *pg)
+{
+    s_pg = pg;
+    script_none();
+    if (g_dom_full) return;
+    s_page_nodes = g_nodes;
+    styles();
+    redraw();
+}
+
+/* The page laid out again as it stands, the boxes as typed (a picture
+ * came: its box is now its size). */
+void script_relayout(Page *pg)
+{
+    if (pg != s_pg || g_dom_full) return;
+    fields_to_tree();
+    redraw();
+}
+
 /* From the main loop: timers that are due, a redraw if scripts changed
  * the page, and a place a script asked to go. */
 void script_tick(Page *pg)
 {
     char why[200];
-    if (pg != s_pg || !s_on || !s_room) return;
+    if (pg != s_pg || !s_on || !s_room || halted()) return;
     if (s_next_timer && (s32)(ms_now() - s_next_timer) >= 0) {
         int r;
         s_task[0] = T_TIMERS;
@@ -1200,15 +1355,17 @@ const char *script_go(void)
 }
 
 int script_state(void) { return !s_count ? 0 : s_on ? 2 : 1; }
+int script_busy(void) { return s_on && s_room && s_count; }   /* this page's scripts are in the room */
+void script_room_gone(void) { s_room = 0; }
 
-void script_site_toggle(Page *pg)
+int script_site_toggle(Page *pg)
 {
     const char *site;
     int at;
-    if (!pg->url[0]) return;
+    if (!pg->url[0]) return 1;
     {
         Url u;
-        if (!url_parse(pg->url, &u)) return;
+        if (!url_parse(pg->url, &u)) return 1;
         site = site_of(u.host);
         sites_load();
         if (sites_has(site, &at)) {
@@ -1228,11 +1385,12 @@ void script_site_toggle(Page *pg)
                 if (start > 0 && s_sites[start - 1] != '\n') start++;
                 for (i = 0; i < need; i++) s_sites[start + i] = site[i];
                 s_sites[start + need] = '\n';
-            }
+            } else { wire("no room in SITES.TXT for ", site); return 0; }
             wire("scripts on for ", site);
         }
         if (s_sites_ok) A->file_write(&s_sites_file, (const u8 *)s_sites);
     }
+    return 1;
 }
 
 /* ---- the door: what the room asks ------------------------------------------------------ */
@@ -1263,7 +1421,7 @@ static char *gstr(u32 *len)
     if (len) *len = n;
     if (n >= 4096) {
         /* long text (innerHTML, a fetch's body): straight from the request */
-        static char big[65536];
+        static char big[sizeof s_req + 1];   /* a request is at most s_req: a text in it never longer */
         for (k = 0; k < n && k < sizeof big - 1; k++) big[k] = (char)s_req[s_ri + k];
         big[k] = 0;
         s_ri += n;
@@ -1459,7 +1617,7 @@ static void set_value(u32 n, const char *v, u32 len)
 {
     u32 at = g_pool_used, k;
     int i;
-    if (g_pool_used + len + 1 > DOM_POOL) return;
+    if (g_pool_used + len + 1 > DOM_POOL) { if (s_pg) page_cut(s_pg); return; }
     for (k = 0; k < len; k++) g_pool[g_pool_used++] = v[k];
     g_pool[g_pool_used++] = 0;
     g_node[n].value = at; g_node[n].vlen = len; g_node[n].flags |= NF_VALUE;
@@ -1467,7 +1625,7 @@ static void set_value(u32 n, const char *v, u32 len)
     for (i = 0; s_pg && i < s_pg->nfields; i++) {
         PageField *f = &s_pg->fields[i];
         if (f->node != n) continue;
-        if (len > f->vcap) len = f->vcap;
+        if (len > f->vcap && !page_field_room(s_pg, f, len)) len = f->vcap;
         for (k = 0; k < len; k++) s_pg->pool[f->val + k] = v[k];
         f->vlen = len;
         page_field_show(s_pg, i);

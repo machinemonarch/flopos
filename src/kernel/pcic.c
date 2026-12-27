@@ -156,7 +156,6 @@ int pcic_probe(void)
     return 0;
 }
 
-int  pcic_sockets(void)   { return s_sockets; }
 u16  pcic_port(void)      { return s_index; }
 u8   pcic_ident(int sock) { return (sock >= 0 && sock < 4) ? s_ident[sock] : 0; }
 
@@ -214,28 +213,39 @@ int pcic_claimed(int sock) { return (s_claimed >> sock) & 1; }
 
 int pcic_power_up(int sock, int io_card)
 {
-    int tries;
+    u32 t0;
+    int i;
 
     if (!s_index || !pcic_present(sock)) return 0;
 
+    /* The waits draw frames (main.c pause_frames): nothing in a frame
+     * touches the socket. */
     pc_set(sock, R_WINDOWS, 0);                       /* nothing mapped   */
     pc_set(sock, R_INTCTL, 0);                        /* hold it in reset */
     if (pc_get(sock, R_POWER) & PW_OUTPUT) {
         pc_set(sock, R_POWER, 0);
-        delay_ms(50);
+        pause_frames(50, 0);
     }
     pc_set(sock, R_POWER, PW_VCC_5V | PW_OUTPUT);     /* 5V: this machine */
-    delay_ms(300);
+    /* The 300 ms in three, to look for Esc between (conn.c): then the
+     * card is not brought up, and whoever asked switches it off again. */
+    for (i = 0; i < 3; i++) {
+        pause_frames(100, 0);
+        if (net_stop_asked()) return 0;
+    }
 
     pc_set(sock, R_INTCTL, (u8)(IC_NORESET | (io_card ? IC_IOCARD : 0)));
-    delay_ms(20);
+    pause_frames(20, 0);
 
-    /* READY goes high when the card has finished thinking about it. */
-    for (tries = 0; tries < 100; tries++) {
+    /* READY goes high when the card has finished thinking about it: up to
+     * a second, a look every 10 ms, and a frame when none has come for
+     * 60 (READY seen a frame late costs only that). */
+    t0 = ms_now();
+    for (;;) {
         if (pc_get(sock, R_STATUS) & ST_READY) return 1;
-        delay_ms(10);
+        if (ms_now() - t0 >= 1000 || net_stop_asked()) return 0;
+        pause_frames(10, 60);
     }
-    return 0;
 }
 
 void pcic_power_down(int sock)

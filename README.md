@@ -1,158 +1,258 @@
 # FLOPOS
-FLOPOS is a cyber-psychedelic (cyberdelic) neurofunkadelic dreamscape built from scratch with Claude for the Toshiba Satellite Pro 430CDT. Tested on real hardware by me (a real mensch).
+The Cyberdelic OS that fits on a 1.44MB floppy. Built with AI and rigorously tested on a Toshiba Satellite Pro 430CDT by me, a real mensch.
 
 ## What it runs on
-It runs on a late 90s laptop equipped with nothing but a 120 MHz Pentium CPU, 32 MB RAM, all of it booted from a 1.44 MB (MF2HD) floppy disk!  
-So far: No dedicated helper servers, services or proxies. All the magic happens on the laptop itself!
+
+It should run on any 1990s PC with at least a 120 MHz Pentium CPU and 32 MB of RAM. The entire OS fits on a 1.44 MB (MF2HD) floppy disk and can be installed to the local hard drive.
+
+Getting online needs a 3Com 3C589 PC Card on a real PC, or an NE2000 network card in QEMU.
+
+## Philosophy
 
 * It does not build on code from any GNU/Linux project.
-* It does not use code from any other open-source project. Only two tables of numbers, the ones the MP3 and AAC standards define, were taken from open-source decoders, and they are credited.
-* Oh yeah, and it's not some scene demo or whatever.
-
-
-TLDR: "It's this weird operating system that works on an old 1990s Toshiba Satellite Pro 430CDT laptop."
+* No dedicated helper services: What runs locally must be computed by the laptop itself.
+* Besides [these tables](licenses/THIRD-PARTY.txt), it does not use code from any other open-source project.
 
 ## Why
-It is an art project with the aim of bridging modern technology with old hardware. An attempt to push the hardware's (and Claude's) limits and see what cool things that can be achieved on a +30 year old retro laptop with the amazing tools of today.
 
-## DISCLAIMER
-It is in NO WAY intended as a daily-driver operating system. I've taken care to the best of my abilities (and expertise as a sysadmin and senior infrastructure engineer) to only implement things in such a way that I feel reduces unnecessary vulnerabilities and dangers. I've been careful to instruct Claude to design the project with as much safety in mind as possible. I've spent hours performing run-tests.  However, this project gives NO WARRANTIES AT ALL as to fitness of purpose and its code IS NOT thoroughly audited.
+FLOPOS is as much an experiment as an art project.
 
--> For a full disclaimer, see the MIT license, in  the file called LICENSE. <-
+The intention is to bridge 30-year-old vintage computers with modern technology, push the limits of what old hardware can run and see what modern AI is capable of building in the process.
 
-## Having said all that:
-It is also INCREDIBLY FUN to run and build! So I share it with the hope that someone out there, running similar hardware, will find it entertaining. Please let me know if you manage to run it on some other hardware or if you just want to share constructive ideas and enjoy the hobby!
+The requested features are based on my experience working as an infrastructure engineer within tech. Not a single line of code was written by hand. Everything was requested in human written language. Mainly English.
 
-... Have a look at yourself:
 ## Screenshots
 
-[![The wizard at the gate, asking his riddle](docs/images/wizard-small.png)](docs/images/wizard.png)[![The terminal, once inside](docs/images/terminal-small.png)](docs/images/terminal.png)  
-[![Saffran on the boot screen](docs/images/saffran-small.png)](docs/images/saffran.png)[![help, in the warm light](docs/images/help-small.png)](docs/images/help.png)  
-[![scribe with a letter](docs/images/scribe-small.png)](docs/images/scribe.png)[![maelcum writing to a cassette](docs/images/maelcum-writing-small.png)](docs/images/maelcum-writing.png)
+Click one to see it in full size.
 
-## So what's it made of? What can it do?
-Everything is its own:
-- A boot sector
-- A protected-mode kernel
-- Verified functionality of the screen, keyboard, sound, floppy, serial line and network card.
-- A network stack with TLS 1.3 and post-quantum key exchange. Yes, you read that right.
-- A Quirky shell: You start Right `here>`. (... Right now. Right here. Right now.) Oh, and there's a help menu! You can also type `[command] help` for examples.
-  - If you type the wrong command, the wizard will guide you with his finite wisdom.
-  - Trust his wisdom. He gets is from a cup of tea he drinks during bootup.
+| [![Saffran the cat behind the boot lines](docs/images/saffran-small.png)](docs/images/saffran.png)<br>Saffran on the boot screen | [![The wizard asleep above his riddle](docs/images/wizard-small.png)](docs/images/wizard.png)<br>The wizard and his riddle | [![A few commands and their answers](docs/images/terminal-small.png)](docs/images/terminal.png)<br>The terminal, once inside |
+|:---:|:---:|:---:|
+| [![Wikipedia's page about the floppy disk, with its pictures](docs/images/browzer-small.png)](docs/images/browzer-wikipedia.png)<br>**browzer: the web browser** | [![An angry letter in scribe](docs/images/scribe-small.png)](docs/images/scribe.png)<br>**scribe: the text editor** | [![A list of files in the inventory](docs/images/inventory-small.png)](docs/images/inventory.png)<br>**inventory: holds your files** |
+| [![A page with a cat asleep on a basket](docs/images/owl-small.png)](docs/images/owl.png)<br>**owl: a PDF/EPUB reader** | [![A cassette read back, ready to restore](docs/images/maelcum-small.png)](docs/images/maelcum-read.png)<br>**maelcum: Read/Write data to cassettes** | [![The HUD rolled down over a web page](docs/images/hud-small.png)](docs/images/hud.png)<br>**The HUD** |
+
+## Disclaimer
+
+FLOPOS is not meant to be your daily-driver operating system. It is designed [with security in mind](docs/design/protections.md), but its code has not been thoroughly audited, and it comes with no warranty. The full legal text is in the [MIT License](LICENSE).
+
+## What can it do?
+
+| Feature | What it does |
+|---|---|
+| **Everything is its own** | The boot sector, the kernel, the drivers, the network stack and the encryption<br>are all rendered from scratch.<br><br>[![A map of the floppy, every file in its own colour](docs/images/feature-own.png)](docs/images/floppy-map.png) |
+| **Post-quantum encryption** | Secure websites open over TLS 1.3 with post-quantum key exchange, wherever the site<br>supports it. That's Post-Quantum Cryptography on a 120 MHz CPU! And it [works](docs/design/protections.md#post-quantum-key-exchange).<br><br>[![Cloudflare's test page saying the connection is post-quantum secure](docs/images/feature-post-quantum.png)](docs/images/browzer-post-quantum.png) |
+| **JavaScript** | Web pages' scripts run in FLOPOS's own engine, [walled](docs/design/protections.md#the-wall-memory-protection) off from everything else<br>and only on the sites you allow.<br><br>[![The Mandelbrot set, drawn by a web page's script](docs/images/feature-javascript.png)](docs/images/browzer-javascript.png) |
+| **An LLM on the floppy** | [The wizard](docs/development/training-the-wizard.md) who guards the shell is a tiny language model that runs on the laptop itself.<br>Type a command that doesn't exist, and he will guide you with his finite wisdom.<br><br>[![The wizard answering four questions](docs/images/feature-wizard.png)](docs/images/wizard-answers.png) |
+| **Web radio and music** | It plays MP3, AAC, Ogg Vorbis, Opus, FLAC, tracker songs and music CDs.<br><br>[![A radio station playing in browzer](docs/images/feature-radio.png)](docs/images/browzer-radio-bulgaria.png) |
+| **Cassette backups** | Your files become sound on an ordinary audio cassette, encrypted if you like.<br><br>[![maelcum ready to write a tape](docs/images/feature-cassette.png)](docs/images/maelcum-write.png) |
+| **Memory protection** | Every app runs behind a [wall](docs/design/protections.md#the-wall-memory-protection). One that crashes is closed, and FLOPOS carries on.<br><br>[![An app closed for reaching outside its own memory](docs/images/feature-wall.png)](docs/images/wall.png) |
+| **Nineteen keyboards** | From **Swedish** to **Japanese** and **Korean**, with **Hebrew** and even **Yiddish**(!) written right to left.<br><br>[![The list of keyboards with their flags](docs/images/feature-keyboards.png)](docs/images/commands-keyboards.png) |
+| **A HUD** | Press `Ctrl-Shift-F10` anywhere to see how hard the 'puterz brain is **'Thunking**,<br>and how much it is **'Membering**.<br><br>[![The HUD's brain and meters](docs/images/feature-hud.png)](docs/images/hud.png) |
+| **Generated music** | C-rendered tunez. |
+| **A wireframe banana** | It tumbles in the upper right corner, for good morale.<br><br>[![The banana](docs/images/feature-banana.png)](docs/images/wizard.png) |
 
 ### Apps to help you out
-- **Browzer**: Text-based web browser which supports online web radio across many streaming formats.
-- **Scribe**: A word processor which can save files to the floppy. Document your experience.
-- **Maelcum**: The coolest data cassette backup program you've ever used. (Probably the only one you've ever used.)
-  - Inspired by a former spaceship pilot in William Gibsons Neuromancer; Maelcum transports your data between cyberdelia and the ferro-oxide realms of your backup tape.
-- **Inventory**: Where your persistent data goes.
 
-
-### Other cool stuff
-
-- **Boots to 800×600** while listing relevant technical incantations. Saffran the cat greets you on the way in.
-- **Generated background... music**: Claude whipped up a couple of C-rendered tunez when I requested something that sounds...  
-    *"As if Autechre and Mefljus had met in the 90s and decided to do an act together with the Prodigy."*  
-    You decide but it *does* grow on you.
-- **Wireframe banana**: Tumbling in the upper right corner for good morale. 
-- **A very tired wizard guarding the shell**: He asks a riddle, if you get it right, you get access.
-- **A HUD**: Every cyberpunks right. `Ctrl-Shift-F10` anywhere shows the sound, the battery, how hard the 'puterz brain is *thunkin'*.
-- **Seventeen keyboards**, from Swedish to Hebrew, Yiddish, Bulgarian and Ukrainian, with Hebrew written right to left and accent keys that work.
-  - `Ctrl-Shift-F1` brings back the keyboard list if you get lost.
-- **Gets online**: DHCP, DNS and `ping`. The `network` command gets you set up.
-- **Music codecs**: MP3, AAC, Ogg Vorbis, FLAC and tracker songs.
-- **Speaks TLS 1.3** with X25519MLKEM768, ML-KEM-768, ChaCha20-Poly1305 and
-  AES-128-GCM, and makes every site prove who it is, up to Mozilla's trusted
-  authorities. All of it written from the standards and checked against
-  their published test answers on the machine itself.
-- **Apps load from the floppy** beside the system, each behind a wall: it
-  can touch only its own memory and must ask the system for everything
-  else.
-- **Remembers you**: a journal on the floppy that any computer can read,
-  and every word it didn't know, which became the list of what to build
-  next.
+| App | What it is |
+|---|---|
+| [browzer](docs/user-guide/browzer.md) | A web browser with pictures, tabs and bookmarks. It plays online web radio across many streaming<br>formats, and runs JavaScript only on the sites you allow. |
+| [scribe](docs/user-guide/scribe.md) | A word processor which can save files to the floppy. Document your experience. |
+| [maelcum](docs/user-guide/maelcum.md) | The coolest data cassette backup program you've ever used. (Probably the only one you've ever used.)<br>Inspired by a former spaceship pilot in William Gibson's Neuromancer, Maelcum transports your data<br>between cyberdelia and the ferro-oxide realms of your backup tape. |
+| [inventory](docs/user-guide/inventory.md) | Where your persistent data goes. It copies files between the floppy and the hard disk, reads CDs, and plays<br>your music, music CDs included. |
+| [owl](docs/user-guide/owl.md) | A book reader for EPUB, PDF and text files. |
+| [decreasemehere](docs/user-guide/decreasemehere.md) | Puts FLOPOS on a hard disk or a CF card, so it starts without the floppy.<br>It speaks in a mix of Nollywood, viral skits and slang. |
 
 ## Quick start
 
-**Put it on a floppy.** Download the newest `flopos-X.Y.Z.img` from the
-[Releases](../../releases) page. It is the whole 1.44MB disk. Then write it
-to a 1.44MB (HD) diskette:
+### What you need
 
-- **Linux**, with this repository: `tools/floppy/writefloppy.sh --image flopos-X.Y.Z.img`.
-  It finds the floppy drive by itself, refuses to touch anything that is
-  not exactly a 1.44MB disk, and checks every byte after writing. So far
-  it has been used with a USB floppy drive; a PC's built-in drive should
-  work the same way, but hasn't been tried.
-- **Linux or a Mac**, without it: `sudo dd if=flopos-X.Y.Z.img of=/dev/YOURFLOPPY bs=512 && sync`.
-  Find the right device first (`lsblk` on Linux, `diskutil list` on a
-  Mac): `dd` writes over whatever you name, a hard disk too.
-- **Windows:** a raw floppy image writer such as RawWrite for Windows,
-  pointed at the image and the A: drive.
+- The newest `flopos-X.Y.Z.zip` from the [Releases](../../releases) page. Unzip it: the floppy image, `flopos-X.Y.Z.img`, is inside. Use its real name in the commands below.
+- A 3.5" high-density floppy (1.44 MB).
+- A floppy drive for your PC. So far only a USB one has been used. A built-in one should work the same way.
 
-Then boot the laptop from the floppy, and answer the wizard.
+**Everything on the floppy will be erased.** If it holds an older FLOPOS, copy its `INVENTORY` folder to your computer first, because your files are in there.
 
-**Build it yourself:**
+### Write the floppy on Linux
+
+1. Put the floppy in the drive, open a terminal in the folder with the image, and list your disks:
+
+   ```sh
+   lsblk
+   ```
+
+   The floppy is the one of 1.4M. A USB drive has a name like `sde`, a built-in one is `fd0`.
+   If your desktop has opened the floppy, unmount it.
+
+2. Write the image, with the name you found in place of `sdX`:
+
+   ```sh
+   sudo dd if=flopos-X.Y.Z.img of=/dev/sdX bs=36k conv=fsync
+   ```
+
+   **Check the name twice: `dd` overwrites whatever you name, hard disks included.**
+
+3. Compare the floppy with the image:
+
+   ```sh
+   sudo cmp flopos-X.Y.Z.img /dev/sdX
+   ```
+
+   No answer means that every byte is right. If it reports a difference, try another floppy.
+
+### Write the floppy with FLOPOS's own script
+
+This way is for Linux too. The script finds the floppy by itself, refuses to write to anything that isn't a 1.44 MB floppy, and carries your files and settings over from an older FLOPOS.
+
+1. Install what it needs, on Debian or Ubuntu:
+
+   ```sh
+   sudo apt install git mtools xxd
+   ```
+
+2. Clone the repository into the folder with the image:
+
+   ```sh
+   git clone https://github.com/machinemonarch/flopos
+   ```
+
+3. Put the floppy in the drive and start the script:
+
+   ```sh
+   flopos/tools/floppy/writefloppy.sh --image flopos-X.Y.Z.img
+   ```
+
+4. Type `yes` when it asks, and your password if it needs it. It writes the floppy, then reads it back and checks every byte.
+
+### Write the floppy on a Mac
+
+1. Put the floppy in the drive, open Terminal in the folder with the image, and list your disks:
+
+   ```sh
+   diskutil list
+   ```
+
+   The floppy is the external one of 1.5 MB, with a name like `disk4`.
+
+2. Unmount it and write the image, with your floppy's number in place of `N`:
+
+   ```sh
+   diskutil unmountDisk /dev/diskN
+   sudo dd if=flopos-X.Y.Z.img of=/dev/rdiskN bs=36k
+   ```
+
+   **Check the number twice: `dd` overwrites whatever you name, hard disks included.**
+
+3. When `dd` says that 1474560 bytes were transferred, take the floppy out:
+
+   ```sh
+   diskutil eject /dev/diskN
+   ```
+
+### Write the floppy on Windows
+
+1. Download [Rawrite32](https://www.netbsd.org/~martin/rawrite32/) and start it. It needs Windows 10 or later. If Windows asks for administrator access, say yes.
+2. Put the floppy in the drive. Click **Open...** and choose the image. If it isn't listed, set the file type to **All files**.
+3. Choose the floppy drive under **Target**, usually A:, and click **Write to disk...**
+
+### Start the laptop
+
+1. Put the floppy in the laptop and switch it on.
+2. Answer the wizard.
+
+If the laptop starts something else, **set it to boot from the floppy drive in its BIOS setup.**
+
+### Try it without the laptop
+
+FLOPOS also runs in QEMU, a virtual machine. These steps are for Linux.
+
+1. Install QEMU, on Debian or Ubuntu:
+
+   ```sh
+   sudo apt install qemu-system-x86
+   ```
+
+2. Start FLOPOS from the folder with the image:
+
+   ```sh
+   qemu-system-i386 \
+     -machine pc,pcspk-audiodev=snd1 \
+     -cpu pentium \
+     -m 32 \
+     -icount shift=4,sleep=on,align=on \
+     -drive file=flopos-X.Y.Z.img,if=floppy,format=raw,snapshot=on \
+     -boot a \
+     -vga std \
+     -audiodev pa,id=snd1 \
+     -device sb16,audiodev=snd1 \
+     -device adlib,audiodev=snd1 \
+     -netdev user,id=n0 \
+     -device ne2k_isa,netdev=n0,iobase=0x300,irq=9
+   ```
+
+3. Answer the wizard in the window that opens.
+
+What you save in it is gone when you close the window. Remove `,snapshot=on` to keep it in the image.
+
+If there is no sound, or you are on a Mac or Windows, the [Testing](docs/development/testing.md#sound-on-your-computer) page lists the other sound settings.
+
+### Build it yourself
+
 Details in [Building](docs/development/building.md).
-
-## On the floppy
-
-The image is a genuine FAT12 floppy. Put it in DOS, Windows, Linux or a Mac
-and you'll find the system, the journal and your documents as ordinary
-files. It just also happens to boot.
 
 ## Documentation
 
-**Using it**
-- [Getting started](docs/user-guide/getting-started.md): putting it on a floppy, booting it, talking to it over a serial cable
-- [Commands](docs/user-guide/commands.md): every word it knows, and the keys at the prompt and on the keyboards
-- [The inventory](docs/user-guide/inventory.md): your files and folders, and how safe they are
-- [scribe](docs/user-guide/scribe.md): the word processor
-- [maelcum](docs/user-guide/maelcum.md): your files on an audio cassette
-- [The network](docs/user-guide/network.md): the network menu, `ping`, and how private it is
-- [browzer](docs/user-guide/browzer.md): the web browser, music and radio, forms, and pages' styles and scripts
+### Using it
 
-**Working on it**
-- [Building](docs/development/building.md): tools, the project's files, the floppy image, the emulator
-- [Testing](docs/development/testing.md): the tests, the test tools, and the hardware for testing on the real laptop
-- [Making apps](docs/development/making-apps.md): programs that live on the floppy beside the system
-- [Releasing](docs/development/releasing.md): version numbers, the changelog, making a release
-- [Training the wizard](docs/development/training-the-wizard.md): how his model is taught
+| Page | What it covers |
+|---|---|
+| [Getting started](docs/development/building.md) | Putting it on a floppy. |
+| [Commands](docs/user-guide/commands.md) | Every word it knows, and the keys at the prompt and on the keyboards. |
+| [browzer](docs/user-guide/browzer.md) | The web browser: keys, music and radio, forms, and pages' styles and scripts. |
+| [scribe](docs/user-guide/scribe.md) | The word processor and its Markdown view. |
+| [inventory](docs/user-guide/inventory.md) | Your files and folders, copying them, music and CDs. |
+| [maelcum](docs/user-guide/maelcum.md) | Your files on an audio cassette. |
+| [owl](docs/user-guide/owl.md) | The book reader, for EPUB, PDF and text files. |
+| [decreasemehere](docs/user-guide/decreasemehere.md) | Putting FLOPOS on a hard disk. |
+| [The HUD](docs/user-guide/hud.md) | The panel over everything, and the music keys. |
+| [The network](docs/user-guide/network.md) | The network menu, `ip` and `ping`. |
+| [The time](docs/user-guide/time.md) | The clock, time zones and signed time. |
 
-**How it is made**
-- [Architecture](docs/design/architecture.md): boot, memory, interrupts, the BIOS, the screen, the disk, the network stack
-- [The hardware](docs/design/hardware.md): the laptop, and what FLOPOS does with each part
-- [Techniques](docs/design/techniques.md): how radio plays without a pause on a 120 MHz Pentium, and the other inventions
-- [The cassette format](docs/design/cassette-format.md): how files become sound on a tape, and are read back
-- [Security](docs/design/security.md): the encryption, how a site proves who it is, and the security review
+### Working on it
 
-**The project**
-- [Roadmap](docs/project/roadmap.md): ideas waiting their turn, and open security items
-- [References](docs/project/references.md): standards, datasheets, tools and inspiration
-- [CHANGELOG.md](CHANGELOG.md): what changed in each release
-- [SECURITY.md](SECURITY.md): reporting a security problem
-- [CONTRIBUTING.md](CONTRIBUTING.md): taking part, and the rules FLOPOS is built by
+| Page | What it covers |
+|---|---|
+| [Building](docs/development/building.md) | The tools, the project's files and the floppy image. |
+| [Testing](docs/development/testing.md) | The emulator, the tests, and testing on the real laptop. |
+| [Making apps](docs/development/making-apps.md) | Programs that live on the floppy beside the system. |
+| [Releasing](docs/development/releasing.md) | Version numbers, the changelog, making a release. |
+| [Training the wizard](docs/development/training-the-wizard.md) | How his model is taught. |
+
+### System Design
+
+| Page | What it covers |
+|---|---|
+| [Architecture](docs/design/architecture.md) | The laptop's hardware, how FLOPOS fits together, and what is on the floppy. |
+| [Protections](docs/design/protections.md) | The encryption, the wall, and what else keeps FLOPOS safe. |
+
+### The project
+
+| Page | What it covers |
+|---|---|
+| [Roadmap](docs/project/roadmap.md) | Ideas waiting their turn. |
+| [References](docs/project/references.md) | Standards, datasheets, tools and inspiration. |
+| [CHANGELOG.md](CHANGELOG.md) | What changed in each release. |
+| [SECURITY.md](SECURITY.md) | Reporting a security problem. |
+| [CONTRIBUTING.md](CONTRIBUTING.md) | Taking part, and the rules FLOPOS is built by. |
 
 ## Provenance
 
-Written from scratch against published standards and the publicly
-documented PC interfaces. Toshiba's manuals and drivers were consulted for
-facts about the machine; none of their code, firmware or text is included,
-and they are not in this repository. See [References](docs/project/references.md).
+Rendered from scratch against published standards and the publicly documented PC interfaces. See [References](docs/project/references.md).
 
-All product names, brands and trademarks mentioned here and in the
-documentation (Toshiba, Satellite Pro, Sound Blaster, Pentium and the rest)
-are the property of their respective owners. FLOPOS is not affiliated with
-or endorsed by any of them.
+All product names, brands and trademarks mentioned here and in the documentation (Toshiba, Satellite Pro, Sound Blaster, Pentium and the rest) are the property of their respective owners. FLOPOS is not affiliated with or endorsed by any of them.
 
 No copyrighted material is included without permission.
 
 ## Licence
 
-Two tables of numbers in the audio decoders come from other projects; see
-[licenses/THIRD-PARTY.txt](licenses/THIRD-PARTY.txt).
+Everything, the code, the documentation and the pictures of Saffran and Ozzy the cats, is under the [MIT License](LICENSE). The tables that came from other projects keep their own licences, listed in [licenses/THIRD-PARTY.txt](licenses/THIRD-PARTY.txt).
 
-
-Everything, the code, the documentation and the pictures of Saffran and
-Ozzy the cats, is under the [MIT License](LICENSE).
-
-Created by Max, built with Claude.
+Created and directed by [Max](https://machinemonarch.com) with code rendered using Claude.

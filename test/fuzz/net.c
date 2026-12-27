@@ -45,6 +45,9 @@ volatile u32 g_ticks = 12345;
 u32  g_cpu_mhz;
 void *halloc(usize bytes) { return calloc(1, bytes ? bytes : 1); }
 u32  ms_now(void) { return s_now += 7; }
+void busy_breathe(void) { }                 /* no screen here */
+int  net_stop_asked(void) { return 0; }
+void clock_wanted(void) { }
 void rand_add(u32 v) { (void)v; }
 void rand_bytes(u8 *out, int n)
 {

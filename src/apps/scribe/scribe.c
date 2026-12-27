@@ -17,7 +17,10 @@
  *   esc     leave (twice, if there is something unsaved)
  *
  * Documents live in the inventory, under names of your choosing: plain
- * text any other computer can read, each as long as it is.  `scribe` alone
+ * text any other computer can read, each as long as it is.  A .TXT or an
+ * .NFO is not Markdown: it is edited as the text it is, styles off, and
+ * kept in the characters it came in (plain.c), DOS's box art and all.  One
+ * too long to hold (80,000 letters) shows as far as it fits, read-only.  `scribe` alone
  * is a new document; `scribe NOTES.MD` or `scribe LETTERS/ANNA.MD` opens
  * that one, or starts it if it is not there; ctrl-o goes to the inventory
  * to pick one.  See doc.c.
@@ -25,8 +28,10 @@
  */
 #include "app.h"
 #include "doc.h"
+#include "textfile.h"
 
 #define ATTRS (AT_BOLD | AT_ITALIC | AT_UNDERLINE)
+#define SCRIBE_VERSION "1.1"             /* after its name, as every program's */
 
 static const Api *A;
 static Doc  s_doc;
@@ -42,6 +47,9 @@ static char s_msg[80];
 static u8   s_msg_col;
 static u8   s_file[FILE_MAX];
 static int  s_md;                        /* showing the Markdown, not the page */
+static int  s_plain;                     /* a text file, not Markdown (plain.c) */
+static Plain s_pf;                       /* ...and how it was kept          */
+static int  s_ro;                        /* only its first part fitted: not to be changed or saved */
 static Doc  s_tmp;
 static u8   s_look_fg[DOC_MAX], s_look_at[DOC_MAX];   /* Markdown colouring */
 static u8   s_look_own[DOC_MAX];        /* ...and the character's own styling */
@@ -399,12 +407,28 @@ static void set_style(int st)
 static void draw(int blink);
 static void undo_forget(void);
 
+/* A name's ending, in any case. */
+static int ends(const char *s, const char *e)
+{
+    int n = slen(s), k = slen(e), i;
+    if (n < k) return 0;
+    for (i = 0; i < k; i++) if ((s[n - k + i] | 32) != (e[i] | 32)) return 0;
+    return 1;
+}
+
 static int load(const char *path)
 {
-    char m[INV_PATH + 16];
-    int n = A->inv_read(path, s_file, FILE_MAX);
+    char m[INV_PATH + 80];
+    InvItem it;
+    int n, cut;
+    if (!A->inv_stat(path, &it)) { say(A->inv_why(), A_ACCENT); return 0; }
+    cut = it.size > FILE_MAX;                    /* the first part only, never a part saved over the whole */
+    n = cut ? A->inv_read_at(path, 0, s_file, FILE_MAX) : A->inv_read(path, s_file, FILE_MAX);
     if (n < 0) { say(A->inv_why(), A_ACCENT); return 0; }
-    doc_from_text(&s_doc, s_file, n);
+    s_plain = !ends(path, ".md");
+    if (s_plain) { cut |= !plain_from(&s_doc, s_file, n, ends(path, ".nfo"), &s_pf); s_md = 0; }
+    else { doc_from_text(&s_doc, s_file, n); cut |= s_doc.len >= DOC_MAX - 1; }
+    s_ro = cut;
     s_cur = 0; s_anchor = -1; s_top = 0; s_dirty = 0;
     A->format(s_path, INV_PATH, "%s", path);
     if (s_md && !to_markdown()) s_md = 0;
@@ -413,37 +437,105 @@ static int load(const char *path)
     undo_forget();
     A->format(m, sizeof m, "Opened %s.", path);
     say(m, A_DIM);
+    if (s_ro) say("Too long to edit: its first part, read-only. owl reads all of it.", A_ACCENT);
+    A->format(m, sizeof m, "[scribe] opened %s: %u letters, %s%s\n", path, (u32)s_doc.len,
+              s_plain ? tf_name(s_pf.enc) : "Markdown", s_ro ? ", read-only" : "");
+    A->wire(m);
     return 1;
 }
 
-/* A name for a new document, typed on the bottom line.  It gets .MD if it
+/* A name for a new document, typed on the bottom line.  It gets .md if it
  * has no ending of its own.  0 if esc. */
+/* The name to save as, edited like any line: arrows and Home/End move,
+ * Shift with them picks, Ctrl-A picks it all, Ctrl-C X V copy, cut and
+ * paste through the one clipboard, typing over a pick replaces it.  Up to
+ * 57 letters (and .md), any but \ / : * ? " < > | */
+#define NAME_MAX_CH 57
+static int bad_in_name(int c)
+{
+    const char *bad = "\\/:*?\"<>|";
+    int i;
+    if (c < 32 || c == 127 || c >= 0x110000) return 1;
+    for (i = 0; bad[i]; i++) if (bad[i] == c) return 1;
+    return 0;
+}
+
 static int ask_name(char *out)
 {
-    char name[13];
-    int n = 0, key, mods, x, i, dot = 0;
-    name[0] = 0;
+    static int cp[NAME_MAX_CH];
+    static char clip[1024];
+    char name[256];
+    int nl = 0, cur = 0, anc = -1, off = 0, key, mods, x, x0, vw, i, n, dot;
     for (;;) {
+        int a = anc < 0 || anc == cur ? cur : anc < cur ? anc : cur;
+        int b = anc < 0 || anc == cur ? cur : anc < cur ? cur : anc;
         draw(0);
         A->win_band(H - 2, 1, W - 2, A_PAPER);
-        x = A->win_text(2, H - 2, "Save as:", A_BRIGHT, A_PAPER);
-        x = A->win_text(x + 1, H - 2, name, A_TEXT, A_HILITE);
-        A->win_put(x, H - 2, '_', A_BRIGHT, A_HILITE, 0);
-        A->win_text(x + 3, H - 2, "\1Enter\1 save  \1Esc\1 not now", A_DIM, A_PAPER);
+        x0 = A->win_text(2, H - 2, "Save as:", A_BRIGHT, A_PAPER) + 1;
+        vw = W - 2 - x0;                         /* up to the frame, never across it */
+        if (cur < off) off = cur;
+        if (cur - off >= vw) off = cur - vw + 1;
+        for (i = off, x = x0; i <= nl && x < x0 + vw; i++, x++) {
+            int ch = i < nl ? cp[i] : ' ';
+            if (i >= a && i < b) A->win_put(x, H - 2, ch, A_PAPER, A_TEXT, 0);      /* picked: dark on light */
+            else A->win_put(x, H - 2, ch, i == cur ? A_BRIGHT : A_TEXT, A_HILITE, i == cur ? AT_UNDERLINE : 0);
+        }
+        if (x + 26 < W - 1) A->win_text(x + 2, H - 2, "\1Enter\1 save  \1Esc\1 not now", A_DIM, A_PAPER);
         do { key = A->key(&mods); if (key < 0) A->pump(0); } while (key < 0);
         if (key == K_ESC) return 0;
-        if (key == K_BKSP) { if (n) name[--n] = 0; continue; }
+        if (mods & M_CTRL) {
+            if (key == 'a') { anc = 0; cur = nl; }
+            else if ((key == 'c' || key == 'x') && b > a) {
+                for (n = 0, i = a; i < b; i++) n += a_ch_put(clip + n, cp[i]);
+                A->clip_put(clip, n);
+                if (key == 'x') {
+                    for (i = b; i < nl; i++) cp[i - (b - a)] = cp[i];
+                    nl -= b - a; cur = a; anc = -1;
+                }
+            } else if (key == 'v') {
+                const char *p = clip;
+                int c;
+                A->clip_get(clip, (int)sizeof clip);
+                if (b > a) { for (i = b; i < nl; i++) cp[i - (b - a)] = cp[i]; nl -= b - a; cur = a; }
+                anc = -1;
+                while ((c = a_ch_next(&p)) != 0 && nl < NAME_MAX_CH) {
+                    if (bad_in_name(c)) continue;
+                    for (i = nl; i > cur; i--) cp[i] = cp[i - 1];
+                    cp[cur++] = c; nl++;
+                }
+            }
+            continue;
+        }
+        if (key == K_LEFT || key == K_RIGHT || key == K_HOME || key == K_END) {
+            if (mods & M_SHIFT) { if (anc < 0) anc = cur; }
+            else anc = -1;
+            if (key == K_LEFT && cur > 0) cur--;
+            if (key == K_RIGHT && cur < nl) cur++;
+            if (key == K_HOME) cur = 0;
+            if (key == K_END) cur = nl;
+            continue;
+        }
+        if (key == K_BKSP || key == K_DEL) {
+            if (b > a) { for (i = b; i < nl; i++) cp[i - (b - a)] = cp[i]; nl -= b - a; cur = a; }
+            else if (key == K_BKSP && cur > 0) { for (i = cur; i < nl; i++) cp[i - 1] = cp[i]; nl--; cur--; }
+            else if (key == K_DEL && cur < nl) { for (i = cur + 1; i < nl; i++) cp[i - 1] = cp[i]; nl--; }
+            anc = -1;
+            continue;
+        }
         if (key == K_ENTER) {
-            if (!n) continue;
-            for (i = 0, dot = 0; i < n; i++) dot |= name[i] == '.';
+            if (!nl) continue;
+            for (i = 0, n = 0, dot = 0; i < nl; i++) { n += a_ch_put(name + n, cp[i]); dot |= cp[i] == '.'; }
+            name[n] = 0;
             if (slen(s_dir) + n + 5 >= INV_PATH) { say("That is too many folders deep.", A_ACCENT); return 0; }
-            A->format(out, INV_PATH, "%s%s%s%s", s_dir, s_dir[0] ? "/" : "", name, dot ? "" : ".MD");
+            A->format(out, INV_PATH, "%s%s%s%s", s_dir, s_dir[0] ? "/" : "", name, dot ? "" : ".md");
             return 1;
         }
-        if (key >= 'a' && key <= 'z') key -= 32;
-        if (n < 12 && ((key >= 'A' && key <= 'Z') || (key >= '0' && key <= '9') || key == '.' || key == '_' || key == '-')) {
-            name[n++] = (char)key;
-            name[n] = 0;
+        if (bad_in_name(key)) continue;
+        if (b > a) { for (i = b; i < nl; i++) cp[i - (b - a)] = cp[i]; nl -= b - a; cur = a; }   /* typing over a pick */
+        anc = -1;
+        if (nl < NAME_MAX_CH) {
+            for (i = nl; i > cur; i--) cp[i] = cp[i - 1];
+            cp[cur++] = key; nl++;
         }
     }
 }
@@ -452,10 +544,12 @@ static int save(void)
 {
     char path[INV_PATH], m[INV_PATH + 32];
     InvItem it;
-    int n;
+    int n, lost = 0;
 
-    n = s_md ? doc_to_plain(&s_doc, s_file, FILE_MAX, -1, 0)
-             : doc_to_text(&s_doc, s_file, FILE_MAX);
+    if (s_ro) { say("Read-only: only its first part is here, so it is not saved.", A_ACCENT); return 0; }
+    n = s_plain ? plain_to(&s_doc, s_file, FILE_MAX, &s_pf, &lost)
+        : s_md ? doc_to_plain(&s_doc, s_file, FILE_MAX, -1, 0)
+               : doc_to_text(&s_doc, s_file, FILE_MAX);
     if (n < 0) {
         A->format(m, sizeof m, "Too long to keep: a document holds %u bytes.", (u32)FILE_MAX);
         say(m, A_ACCENT);
@@ -473,7 +567,8 @@ static int save(void)
     A->format(s_path, INV_PATH, "%s", path);
     s_dirty = 0;
     A->format(m, sizeof m, "Saved as %s, %u bytes.", path, (u32)n);
-    say(m, A_BRIGHT);
+    if (lost) A->format(m, sizeof m, "Saved. %u letters became ?: its characters lack them.", (u32)lost);
+    say(m, lost ? A_ACCENT : A_BRIGHT);
     A->format(m, sizeof m, "[scribe] saved %s %u\n", path, (u32)n);
     A->wire(m);
     return 1;
@@ -483,6 +578,12 @@ static int save(void)
 static void doc_name(char *out, int cap)
 {
     int e = para_end(0), k = s_md ? md_prefix(0, 0) : 0, n = 0;
+    if (s_plain && s_path[0]) {                  /* a text's first line may be anything: its file's name */
+        const char *t = s_path;
+        for (n = 0; s_path[n]; n++) if (s_path[n] == '/' || s_path[n] == ':') t = s_path + n + 1;
+        A->format(out, (u32)cap, "%s", t);
+        return;
+    }
     for (; k < e && n < cap - 1; k++) {
         if (s_md && cells_are(k, e, "<u>"))  { k += 2; continue; }
         if (s_md && cells_are(k, e, "</u>")) { k += 3; continue; }
@@ -494,6 +595,11 @@ static void doc_name(char *out, int cap)
     out[n] = 0;
     if (!n) A->format(out, (u32)cap, "%s", "untitled");
 }
+
+/* What a cell shows: a tab as a space, DOS's box art as the system draws
+ * it, typography the font lacks plainly (lib/textfile). */
+static int shown(int c)   /* a tab, a 0, or the end mark DOS put after an NFO: a blank */
+{ return c == '\t' || c == TF_RAW || c == TF_RAW + 0x1A ? ' ' : tf_shown(c); }
 
 static void put_hint(int y, const char *t)
 {
@@ -512,9 +618,13 @@ static void draw(int blink)
     A->win_frame(0, A_GREY);
 
     doc_name(name, (int)sizeof name);
-    x = A->win_text(2, 0, " scribe ", A_BRIGHT, pp);
-    x = A->win_text(x, 0, A->os_version(), A_DIM, pp);   /* which FLOPOS it came with */
-    x = A->win_text(x, 0, " ", A_GREY, pp);
+    x = A->win_text(2, 0, " ", A_GREY, pp);
+    {                                            /* the name in the frame's own colours, which turn */
+        const char *n = "scribe";
+        int i;
+        for (i = 0; n[i]; i++) A->win_put(x++, 0, n[i], (u8)(A_NEON + (i * 2) % A_NEON_N), pp, 0);
+    }
+    x = A->win_text(x, 0, " " SCRIBE_VERSION " ", A_DIM, pp);
     A->win_put(x++, 0, A_FR_H, A_GREY, pp, 0);
     x = A->win_text(x, 0, " ", A_GREY, pp);
     { const char *t = name; int c;
@@ -527,6 +637,10 @@ static void draw(int blink)
         static const char *lab[3] = { "B", "I", "U" };
         static const u8 bit[3] = { AT_BOLD, AT_ITALIC, AT_UNDERLINE };
         u8 cur_at = s_md ? (u8)(s_cur > 0 && s_doc.c[s_cur - 1].ch != '\n' ? s_look_own[s_cur - 1] : 0) : s_pen;
+        if (s_plain) {
+            A->format(m, sizeof m, "Plain text, %s%s", tf_name(s_pf.enc), s_ro ? ", read-only" : "");
+            A->win_text(2, 1, m, s_ro ? A_ACCENT : A_BRIGHT, pp);
+        } else
         for (i = 0; i < 3; i++) {
             int on = cur_at & bit[i];
             u8 bg = on ? A_HILITE : pp;
@@ -534,7 +648,8 @@ static void draw(int blink)
             A->win_put(3 + i * 4, 1, (u8)lab[i][0], on ? A_BRIGHT : A_DIM, bg, bit[i]);
             A->win_put(4 + i * 4, 1, ']', A_DIM, bg, 0);
         }
-        if (s_md) {
+        if (s_plain) { }
+        else if (s_md) {
             int st;
             md_prefix(para_start(s_cur), &st);
             A->win_text(15, 1, s_style_name[st], A_BRIGHT, pp);
@@ -558,7 +673,7 @@ static void draw(int blink)
             int sel = pos >= a && pos < b;
             u8 cfg = s_md ? s_look_fg[pos] : fg;
             u8 cat = s_md ? s_look_at[pos] : (u8)((c->at & ATTRS) | sat);
-            A->win_put(2 + L->x0 + i, 3 + y, c->ch, sel ? A_BRIGHT : cfg,
+            A->win_put(2 + L->x0 + i, 3 + y, shown(c->ch), sel ? A_BRIGHT : cfg,
                        sel ? A_SELECT : pp, cat);
         }
     }
@@ -568,7 +683,7 @@ static void draw(int blink)
     if (blink && cl >= s_top && cl < s_top + TH) {
         Line *L = &s_line[cl];
         int cx = 2 + L->x0 + (s_cur - L->start);
-        int ch = s_doc.c[s_cur].ch == '\n' ? ' ' : s_doc.c[s_cur].ch;
+        int ch = s_doc.c[s_cur].ch == '\n' ? ' ' : shown(s_doc.c[s_cur].ch);
         if (cx > W - 2) cx = W - 2;
         A->win_put(cx, 3 + cl - s_top, ch, A_PAPER, A_BRIGHT, 0);
     }
@@ -582,7 +697,10 @@ static void draw(int blink)
     }
     A->win_text(W - 2 - slen(m), H - 2, m, A_DIM, pp);
 
-    if (s_md)
+    if (s_plain)
+        put_hint(H - 1, W >= 84 ? " \1^C\1 \1^X\1 \1^V\1 copy, cut, paste  \1^Z\1 undo  \1^S\1 save  \1^O\1 open  \1^N\1 new  \1esc\1 "
+                                : " \1^Z\1 undo  \1^S\1 save  \1^O\1 open  \1esc\1 ");
+    else if (s_md)
         put_hint(H - 1, W >= 76 ? " **bold**  *italic*  <u>underline</u>  # heading  % title  \1^M\1 the page "
                                 : " **bold** *italic* <u>under</u>  # head  % title  \1^M\1 page ");
     else
@@ -670,18 +788,38 @@ static void undo_forget(void) { s_nundo = s_nredo = 0; s_last_kind = G_NONE; s_l
 static DCell s_clip[DOC_MAX];
 static int   s_nclip;
 
+/* The same as plain text goes on the one clipboard, for the shell and the
+ * other programs; pasted back here it keeps its styling if nothing else
+ * has been copied since. */
+static char s_clip_txt[4097];
+static int  s_clip_txt_n;
+
 static void copy_sel(void)
 {
-    int a = sel_from(), b = sel_to(), k;
+    int a = sel_from(), b = sel_to(), k, n = 0;
     if (!have_sel()) return;
     if (b > s_doc.len - 1) b = s_doc.len - 1;
     for (k = a; k < b; k++) s_clip[k - a] = s_doc.c[k];
     s_nclip = b - a;
+    for (k = a; k < b && n < 4092; k++) n += a_ch_put(s_clip_txt + n, s_doc.c[k].ch);
+    s_clip_txt[n] = 0;
+    s_clip_txt_n = n;
+    A->clip_put(s_clip_txt, n);
 }
 
 static void paste(void)
 {
     int k;
+    static char got[4097];
+    int n = A->clip_get(got, (int)sizeof got);
+    for (k = 0; k < n && k < s_clip_txt_n && got[k] == s_clip_txt[k]; k++) { }
+    if (n && !(s_nclip && n == s_clip_txt_n && k == n)) {     /* copied elsewhere: as plain text */
+        const char *p = got;
+        int c;
+        while ((c = a_ch_next(&p)) != 0) if (c == '\n' || c >= 32) insert(c, c == '\n' ? 0 : s_pen);
+        pen_from_cursor();
+        return;
+    }
     if (!s_nclip) { say("Nothing copied yet.", A_DIM); return; }
     if (have_sel()) remove_range(sel_from(), sel_to());
     s_anchor = -1;
@@ -744,6 +882,8 @@ int app_main(const Api *api, int argc, char **argv)
     u32 ver_before = 0;
 
     A = api;
+    A->keys_text(1);                     /* a word processor: everything typed is text */
+    { int n; const u8 *l = tf_letters(&n); A->letters(l, n); }   /* DOS's signs the font lacks */
     A->win_open(A->screen_cols(), A->screen_rows());
     W = A->win_width(); H = A->win_height();
     TW = W - 4; TH = H - 6;
@@ -786,6 +926,8 @@ int app_main(const Api *api, int argc, char **argv)
             else {
                 char m[INV_PATH + 40];
                 A->format(s_path, INV_PATH, "%s", arg);
+                s_plain = !ends(arg, ".md");             /* a new text file: UTF-8, or DOS's for an .NFO */
+                s_pf.enc = ends(arg, ".nfo") ? TF_CP437 : TF_UTF8;
                 A->format(m, sizeof m, "A new document; ^S saves it as %s.", arg);
                 say(m, A_DIM);
             }
@@ -797,6 +939,12 @@ int app_main(const Api *api, int argc, char **argv)
         if (changed) { layout(); keep_cursor_visible(); }
         if (changed || b != blink) { draw(b); blink = b; changed = 0; }
 
+        if (pending && s_ro && s_ver != ver_before) {   /* read-only: the change taken back */
+            snap_give(&s_pend);
+            s_dirty = 0; s_ver = ver_before; changed = 1;
+            say("Read-only: too long to edit here. owl reads all of it.", A_ACCENT);
+            continue;
+        }
         if (pending) { undo_after(kind, cur_before, ver_before); pending = 0; }
         key = A->key(&mods);
         if (key < 0) { A->pump(0); continue; }
@@ -816,6 +964,11 @@ int app_main(const Api *api, int argc, char **argv)
 
         if (mods & M_CTRL) {
             int sh = mods & M_SHIFT;
+            if (s_plain && (key == 'b' || key == 'i' || key == 'u' || key == 'p' || key == 'm' || key == 't' ||
+                            (key >= '0' && key <= '4'))) {
+                say("A text file has no styles: it is kept as plain text.", A_DIM);
+                continue;
+            }
             switch (key) {
             /* moving and selecting by words, and to either end */
             case K_LEFT:  move_to(word_left(s_cur), sh); break;
@@ -857,7 +1010,7 @@ int app_main(const Api *api, int argc, char **argv)
                 if (s_dirty) { say("Save this first (^S), or ^N to throw it away.", A_ACCENT); break; }
                 /* The inventory is where documents are picked from; it comes
                  * back here with the one chosen. */
-                A->format(m, sizeof m, "inventory %s", s_path[0] ? s_path : s_dir);
+                A->format(m, sizeof m, "inventory \"%s\"", s_path[0] ? s_path : s_dir);
                 A->then(m);
                 A->win_close();
                 return 0;
@@ -865,7 +1018,7 @@ int app_main(const Api *api, int argc, char **argv)
             case 'n':
                 if (s_dirty && s_esc != 2) { say("Unsaved. ^N again throws it away.", A_ACCENT); s_esc = 2; break; }
                 doc_empty(&s_doc);
-                s_cur = 0; s_anchor = -1; s_dirty = 0; s_pen = 0; s_top = 0; s_esc = 0;
+                s_cur = 0; s_anchor = -1; s_dirty = 0; s_pen = 0; s_top = 0; s_esc = 0; s_plain = s_ro = 0;
                 s_path[0] = 0;
                 undo_forget();
                 say("A new document.", A_DIM);
@@ -880,7 +1033,7 @@ int app_main(const Api *api, int argc, char **argv)
             if (s_dirty && !s_esc) { say("Unsaved. ^S saves; esc again leaves without saving.", A_ACCENT); s_esc = 1; break; }
             if (s_back) {                        /* back to the inventory it was opened from */
                 char m[INV_PATH + 16];
-                A->format(m, sizeof m, "inventory %s", s_path[0] ? s_path : s_dir);
+                A->format(m, sizeof m, "inventory \"%s\"", s_path[0] ? s_path : s_dir);
                 A->then(m);
             }
             A->win_close();

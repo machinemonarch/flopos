@@ -77,10 +77,25 @@ static inline u32 tsc32(void)
     return lo;
 }
 
+/* Four bytes a store in the middle: a store that misses the cache is a trip
+ * on the bus whatever its size, and the laptop has no second cache, so a
+ * byte at a time made clearing the player's megabytes stand the screen
+ * still 300 ms. */
 static inline void memset8(void *d, u8 v, usize n)
 {
-    __asm__ __volatile__("cld; rep stosb"
-                         : "+D"(d), "+c"(n) : "a"(v) : "memory");
+    u32 w = v * 0x01010101u;
+    usize head;
+    if (n < 16) {
+        __asm__ __volatile__("cld; rep stosb" : "+D"(d), "+c"(n) : "a"(w) : "memory");
+        return;
+    }
+    head = (usize)(-(u32)d & 3u);
+    n -= head;
+    __asm__ __volatile__("cld; rep stosb" : "+D"(d), "+c"(head) : "a"(w) : "memory");
+    head = n >> 2;
+    __asm__ __volatile__("rep stosl" : "+D"(d), "+c"(head) : "a"(w) : "memory");
+    n &= 3u;
+    __asm__ __volatile__("rep stosb" : "+D"(d), "+c"(n) : "a"(w) : "memory");
 }
 
 static inline void memset32(void *d, u32 v, usize dwords)

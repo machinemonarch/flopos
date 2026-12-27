@@ -1060,6 +1060,7 @@ NATIVE(timer_set)                         /* 0 setTimeout, 1 setInterval, 2 requ
     arr_push(vm, t, ARG(0));
     arr_push(vm, t, v_obj(a));
     arr_push(vm, t, v_bool(vm->long_turn));       /* made in a Worker's turn: one itself */
+    if (t->u.arr.len != 6) { UNTEMP(vm, 1); return v_undef(); }   /* out of room: never a timer half made */
     arr_push(vm, vm->timers, v_obj(t));
     UNTEMP(vm, 1);
     return v_num(vm->next_timer);

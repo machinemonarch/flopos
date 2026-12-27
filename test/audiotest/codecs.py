@@ -2,6 +2,7 @@
 """FLOPOS's decoders against GStreamer's, on files GStreamer makes.
 
     test/audiotest/codecs.py [CASE ...]        (no CASE: all of them)
+    test/audiotest/codecs.py --stereo [CASE ...]
 
 Each case encodes a few seconds of a source recording with GStreamer (an
 encoder and its settings), decodes the file with FLOPOS's own decoders
@@ -15,6 +16,11 @@ refused.
 
 The source is ~/.cache/flopos-fuzz/audio/seed*.mp3 (the bench site's); the
 files made are kept in build/audiotest/codecs/.
+
+--stereo: each format in two channels, decoded in stereo, each side against
+GStreamer's same side (the same thresholds).  The source is the first 20 s of
+build/audiotest/codecs/st1.mp3, any song with wide stereo; how alike its two
+sides are is printed, since a test of sides that are the same proves nothing.
 """
 import glob, os, struct, subprocess, sys
 import numpy as np
@@ -41,6 +47,18 @@ CASES = {
     "opus-24-hybrid": ("audio/x-raw,rate=48000,channels=2 ! opusenc bitrate=24000 bandwidth=superwideband ! oggmux", "m.opus", "oggdemux ! opusdec ! audio/x-raw,channels=1"),
     "opus-12-silk": ("audio/x-raw,rate=48000,channels=1 ! opusenc bitrate=12000 bandwidth=wideband audio-type=voice ! oggmux", "n.opus", "oggdemux ! opusdec ! audio/x-raw,channels=1"),
     "opus-96-short": ("audio/x-raw,rate=48000,channels=2 ! opusenc bitrate=96000 frame-size=5 ! oggmux", "o.opus", "oggdemux ! opusdec ! audio/x-raw,channels=1"),
+}
+
+# Stereo: (encoder after the 44.1 kHz stereo source, file, reference decoder)
+STEREO = {
+    "wav": ("wavenc", "s.wav", "wavparse"),
+    "flac": ("flacenc", "s.flac", "flacparse ! flacdec"),
+    "ogg-flac": ("flacenc ! oggmux", "s-flac.oga", "oggdemux ! flacparse ! flacdec"),
+    "vorbis": ("vorbisenc quality=0.4 ! oggmux", "s.ogg", "oggdemux ! vorbisdec"),
+    "opus": ("audioresample ! audio/x-raw,rate=48000 ! opusenc bitrate=128000 ! oggmux", "s.opus", "oggdemux ! opusdec"),
+    "aac-adts": ("avenc_aac bitrate=128000 ! aacparse ! audio/mpeg,stream-format=adts", "s.aac", "aacparse ! avdec_aac"),
+    "m4a": ("avenc_aac bitrate=128000 ! aacparse ! qtmux", "s.m4a", "qtdemux ! aacparse ! avdec_aac"),
+    "mp3": ("lamemp3enc target=bitrate bitrate=192 cbr=true", "s.mp3", "mpegaudioparse ! mpg123audiodec"),
 }
 
 # Opus's speech layers (SILK, hybrid) are not read: a file of nothing else must be refused.
@@ -150,7 +168,51 @@ def compare(a, b, rate):
     gain = np.sqrt((a ** 2).mean() / max((b ** 2).mean(), 1e-9))
     return (float(np.median(cs)) if cs else 0.0), gain, lag
 
+def stereo_source():
+    """The first 20 s of st1.mp3, as raw 16-bit stereo at 44.1 kHz."""
+    src, raw = os.path.join(OUT, "st1.mp3"), os.path.join(OUT, "st1.raw")
+    if not os.path.exists(src): sys.exit("FAILED: no %s (any song with wide stereo)" % src)
+    if not os.path.exists(raw):
+        if not gst('filesrc location="%s" ! mpegaudioparse ! mpg123audiodec ! audioconvert ! audioresample '
+                   '! audio/x-raw,format=S16LE,channels=2,rate=44100 ! filesink location="%s"' % (src, raw)):
+            sys.exit("FAILED: GStreamer could not decode %s" % src)
+        b = open(raw, "rb").read()[:20 * 44100 * 4]
+        open(raw, "wb").write(b)
+    return raw
+
+def stereo_main(names):
+    names = names or list(STEREO)
+    build()
+    raw = stereo_source()
+    failed = 0
+    for name in names:
+        enc, fname, how = STEREO[name]
+        path = os.path.join(OUT, fname)
+        if not os.path.exists(path) and not gst('filesrc location="%s" ! rawaudioparse format=pcm pcm-format=s16le sample-rate=44100 '
+                                                 'num-channels=2 ! audioconvert ! %s ! filesink location="%s"' % (raw, enc, path)):
+            print("FAILED  %s: GStreamer could not make it" % name); failed += 1; continue
+        r = subprocess.run([DEC, "--stereo", path], capture_output=True)
+        info = r.stderr.decode().strip()
+        rate = int(info.split(", ")[1].split()[0]) if " Hz" in info else 0
+        a = np.frombuffer(r.stdout, dtype="<i2").astype(float)
+        if not rate or len(a) < 2:
+            print("FAILED  %s: %s" % (name, info or "nothing came out")); failed += 1; continue
+        ref = os.path.join(OUT, fname + ".ref2.raw")
+        if not gst('filesrc location="%s" ! %s ! audioconvert ! audioresample quality=10 ! audio/x-raw,format=S16LE,channels=2,rate=%d '
+                   '! filesink location="%s"' % (path, how, rate, ref)):
+            print("FAILED  %s: GStreamer could not decode it" % name); failed += 1; continue
+        b = np.fromfile(ref, dtype="<i2").astype(float)
+        a, b = a[:len(a) // 2 * 2], b[:len(b) // 2 * 2]
+        res = [compare(a[k::2], b[k::2], rate) for k in (0, 1)]
+        alike = compare(b[0::2], b[1::2], rate)[0]
+        good = all(c >= 0.98 and 0.5 <= g <= 1.0 for c, g, _ in res) and abs(res[0][2] - res[1][2]) <= 1
+        failed += not good
+        print("%-7s %-10s left %.4f gain %.2f  right %.4f gain %.2f  (sides alike %.2f; %s)" %
+              ("ok" if good else "FAILED", name, res[0][0], res[0][1], res[1][0], res[1][1], alike, info))
+    sys.exit(1 if failed else 0)
+
 def main():
+    if sys.argv[1:2] == ["--stereo"]: return stereo_main(sys.argv[2:])
     names = sys.argv[1:] or list(CASES)
     os.makedirs(OUT, exist_ok=True)
     build()

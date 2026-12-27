@@ -109,6 +109,28 @@ int glyph_wide(int c)
     return '?' - 32;
 }
 
+/* Korean, put together from its pieces (gen/hangul.c, made by
+ * tools/build/mkhangul.py): seven wide, eleven tall, bit 0 the left pixel. */
+extern const u8  g_hangul_lay[21];
+extern const u16 g_hangul_ini[19][6][11], g_hangul_med[21][2][11], g_hangul_fin[28][11], g_hangul_lone[51][11];
+
+int hangul_rows(int c, u16 out[11])
+{
+    int i;
+    if (c >= 0xAC00 && c <= 0xD7A3) {
+        int s = c - 0xAC00, l = s / 588, v = (s / 28) % 21, t = s % 28, last = t != 0;
+        int lay = g_hangul_lay[v] + last;
+        for (i = 0; i < 11; i++)
+            out[i] = (u16)(g_hangul_ini[l][lay][i] | g_hangul_med[v][last][i] | g_hangul_fin[t][i]);
+        return 1;
+    }
+    if (c >= 0x3131 && c <= 0x3163) {
+        for (i = 0; i < 11; i++) out[i] = g_hangul_lone[c - 0x3131][i];
+        return 1;
+    }
+    return 0;
+}
+
 int glyph_index(int c)
 {
     if (c >= CH_WIDE) return glyph_wide(c);
@@ -168,14 +190,6 @@ void draw_text(u8 *buf, int x, int y, const char *s, u8 colour)
         x += DRAW_ADV;
         if (x >= SCR_W) break;
     }
-}
-
-/* A one-pixel drop shadow is the difference between readable and not, when
- * the thing behind the text is a moving field of colour. */
-void draw_text_shadow(u8 *buf, int x, int y, const char *s, u8 fg, u8 bg)
-{
-    draw_text(buf, x + 1, y + 1, s, bg);
-    draw_text(buf, x, y, s, fg);
 }
 
 /* A shadow on all four sides, not just below.  Over a photograph there is
@@ -251,34 +265,10 @@ void draw_line_clipped(u8 *buf, int x0, int y0, int x1, int y1, u8 colour,
     }
 }
 
-void draw_rect(u8 *buf, int x, int y, int w, int h, u8 colour)
-{
-    int i;
-    for (i = 0; i < h; i++) draw_hline(buf, x, y + i, w, colour);
-}
-
 void draw_frame(u8 *buf, int x, int y, int w, int h, u8 colour)
 {
     draw_hline(buf, x, y, w, colour);
     draw_hline(buf, x, y + h - 1, w, colour);
     draw_vline(buf, x, y, h, colour);
     draw_vline(buf, x + w - 1, y, h, colour);
-}
-
-/* Pull a region's palette indices down, which on every ramp reads as
- * "fade towards black".  Used to seat a panel over a live background. */
-void draw_shade_box(u8 *buf, int x, int y, int w, int h, u8 sub)
-{
-    int i, j;
-    if (x < 0) { w += x; x = 0; }
-    if (y < 0) { h += y; y = 0; }
-    if (x + w > SCR_W) w = SCR_W - x;
-    if (y + h > SCR_H) h = SCR_H - y;
-    for (j = 0; j < h; j++) {
-        u8 *p = buf + (y + j) * SCR_W + x;
-        for (i = 0; i < w; i++) {
-            int v = p[i] - sub;
-            p[i] = (u8)(v < 0 ? 0 : v);
-        }
-    }
 }

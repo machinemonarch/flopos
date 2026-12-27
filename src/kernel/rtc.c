@@ -97,8 +97,8 @@ int rtc_read(u8 *hour, u8 *min, u8 *sec, u16 *year, u8 *month, u8 *day)
  * checked against a date in 1996.  So the clock is set from two places:
  *
  *   the network, when there is one: one question to a time server,
- *   signed with NTS (nts.c), kept in Swedish time,
- *   since that is where this laptop lives;
+ *   signed with NTS (nts.c), kept in the zone's time (Sweden's, where
+ *   this laptop lives, until the clock menu says another);
  *
  *   and, with no network, the time this machine last said goodbye, kept
  *   on the floppy by `bye`: not right, but near, and near is all a
@@ -170,25 +170,44 @@ void rtc_set_seconds(u32 s)
     cmos_write(0x0B, (u8)(statb & 0x7F));
 }
 
-/* Sweden's offset from UTC at a moment in UTC: an hour, and two in summer,
- * from 01:00 UTC on the last Sunday of March to the same on the last
- * Sunday of October, as all of the EU does it.  2000-01-01 was a Saturday. */
-static u32 sweden(u32 utc)
+/* The zone's offset from UTC at a moment in UTC (the clock menu's zone and
+ * summer time; Sweden's until changed): its quarter hours, and an hour more
+ * in Europe's summer, from 01:00 UTC on the last Sunday of March to the
+ * same on the last Sunday of October, as all of Europe does it.  West of
+ * Greenwich it is negative, which the unsigned sums carry.  2000-01-01
+ * was a Saturday. */
+static u32 zone_at(u32 utc)
 {
-    u32 y, m, d, mar, oct;
+    u32 y, m, d, mar, oct, z = nts_zone();
     date_from(utc / 86400u, &y, &m, &d);
     mar = days_of(y, 3, 31);  mar -= (mar + 6) % 7;
     oct = days_of(y, 10, 31); oct -= (oct + 6) % 7;
-    return utc >= mar * 86400u + 3600u && utc < oct * 86400u + 3600u ? 7200u : 3600u;
+    return (u32)(((s8)z + 4) * 900) +
+           (!(z & 256) && utc >= mar * 86400u + 3600u && utc < oct * 86400u + 3600u ? 3600u : 0);
 }
 
-/* The clock keeps Swedish time; certificates are dated in UTC.  The date
+/* The clock's own time as UTC; zone_at(0) is a winter's day, so the zone
+ * without its summer hour. */
+static u32 utc_of(u32 local) { return local - zone_at(local - zone_at(0)); }
+
+/* Another zone or summer rule (z as nts_zone has it): the clock and the
+ * time of the last goodbye move with it, the moment they name stays. */
+void clock_zone(u32 z)
+{
+    u32 now = rtc_seconds(), was = store_clock_get(), utc = utc_of(now), d = zone_at(utc);
+    nts_zone_set(z);
+    d = zone_at(utc) - d;
+    if (now) rtc_set_seconds(now + d);
+    if (was) store_clock_set(was + d);
+}
+
+/* The clock keeps the zone's time; certificates are dated in UTC.  The date
  * as YYYYMMDD and the time of day as hhmmss, both UTC; 0 if unreadable. */
 int rtc_utc(u32 *date, u32 *tod)
 {
     u32 local = rtc_seconds(), utc, y, m, d, s;
     if (!local) return 0;
-    utc = local - sweden(local - 3600u);
+    utc = utc_of(local);
     date_from(utc / 86400u, &y, &m, &d);
     s = utc % 86400u;
     *date = y * 10000u + m * 100u + d;
@@ -212,11 +231,21 @@ static s32 s_drift;
 static int s_drift_known;
 int clock_drift(s32 *secs) { *secs = s_drift; return s_drift_known; }
 
+/* An address from the network owes the clock a setting, paid at the first
+ * connection anywhere (conn.c), not there and then: asking the time is two
+ * secure handshakes, and whoever only typed `net` or `ping` should not sit
+ * through them. */
+static int s_owed;
+void clock_wanted(void) { s_owed = 1; }
+int  clock_owed(void)   { return s_owed; }
+
 int clock_from_network(void)
 {
-    u32 utc = nts_time(), local, was = store_clock_get(), before;
+    u32 utc, local, was = store_clock_get(), before;
+    s_owed = 0;                                           /* asked once an address */
+    utc = nts_time();
     if (!utc) return 0;                                   /* unsigned time is no time */
-    local = utc + sweden(utc);
+    local = utc + zone_at(utc);
     if (local < 24u * 365u * 86400u) return 0;            /* before 2024: no */
     if (was && local + 86400u < was) {
         serial_printf("[clock] the time server says earlier than the last goodbye; not believed\n");

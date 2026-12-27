@@ -22,8 +22,6 @@ static u32   s_boot_ms;
 
 static const char *s_place = "here";
 
-const char *shell_place(void) { return s_place; }
-
 /* ---- small string helpers -------------------------------------------- */
 static int lower(int c) { return (c >= 'A' && c <= 'Z') ? c - 'A' + 'a' : c; }
 
@@ -123,6 +121,15 @@ typedef struct {
 static const Cmd s_cmds[];
 static int s_cmd_count(void);
 static const Cmd s_diag[];
+/* Every word Tab can finish: the listed ones and the apps (the
+ * instruments stay unlisted, so Tab does not give them away either). */
+void shell_names(void (*fn)(const char *word, void *ctx), void *ctx)
+{
+    int i;
+    for (i = 0; i < s_cmd_count(); i++) fn(s_cmds[i].name, ctx);
+    apps_names(fn, ctx);
+}
+
 static int s_diag_count(void);
 static void cmd_report(void);
 static void cmd_net(void);
@@ -135,11 +142,11 @@ static int net_ready_here(int chatty);
  * whichever buffer is the size the screen actually is; drawing it into
  * the small one at the big one's row width writes most of half a megabyte
  * past the end, which is what bye, reboot and whaaat all used to do. */
-static void screen_now(void)
+void screen_now(void)
 {
     u32 t = ms_now();
     if (vga_is_big()) {                 /* drawn at the big screen's own pixels */
-        mood_draw_big(vga_canvas(), vga_width(), vga_height(), t);
+        mood_draw_big(vga_canvas_fresh(), vga_width(), vga_height(), t);
         banana_draw_big(vga_canvas(), vga_width(), vga_height(), t);
         vga_keep_composed();
     } else {
@@ -204,15 +211,25 @@ static void cmd_help(void)
     say_dim("Put help after a word for more: ping help");
 }
 
+/* Keep the small choices for the next start: music off, gibson, quirks
+ * off, then the rhythm and the mood (each one more than its number). */
+static void prefs_keep(void)
+{
+    store_prefs_set((snd_enabled() ? 0u : 1u) | (snd_gibson(-1) ? 2u : 0u) | (term_quirks_on() ? 0u : 4u)
+                    | (serial_wire_on() ? 8u : 0u)
+                    | (u32)(snd_pattern() + 1) << 8 | (u32)(mood_get() + 1) << 16);
+}
+
 static void cmd_gibson(void)
 {
     int on = snd_gibson(-1);
     if (s_argc >= 2 && eq_ci(s_argv[1], "on"))  on = 1;
     else if (s_argc >= 2 && eq_ci(s_argv[1], "off")) on = 0;
     else { say_dim(on ? "Keys sound like a film's mainframe. gibson off stops it."
-                      : "Keys are quiet. gibson on makes them sound like a film's mainframe."); return; }
-    if (snd_gibson(on) != on) { say("There is no sound card here to make the sounds with."); return; }
+                      : "Keys are quiet. gibson on makes them sound like a film's mainframe."); prefs_keep(); return; }
+    if (snd_gibson(on) != on) { say("There is no sound card here to make the sounds with."); prefs_keep(); return; }
     say(on ? "Keys sound like a film's mainframe now." : "Keys are quiet again.");
+    prefs_keep();
 }
 
 static void cmd_clear(void)
@@ -293,10 +310,12 @@ static void cmd_sys(void)
                 term_cols(), term_rows(), term_face()->name);
     term_newline();
     term_printf("audio   pc speaker%s",
-                snd_has_fm() ? " and opl2 fm" : ", no fm chip answered");
+                snd_has_fm() == 3 ? " and opl3 fm" : snd_has_fm() ? " and opl2 fm" : ", no fm chip answered");
     term_newline();
     term_printf("disk    bios drive %x, %s", BOOTINFO_DRIVE,
                 store_ready() ? "readable and writable" : "read only");
+    term_newline();
+    term_printf("boot    from the %s", (BOOTINFO_DRIVE & 0x80) ? "hard disk" : "floppy disk");
     term_newline();
     if (store_ready()) {
         term_printf("memory  %u boots so far", store_boots());
@@ -329,10 +348,11 @@ static void cmd_mood(void)
         mood_set(mood_get() + 1);
     }
 
-    mood_apply_palette(12);
+    mood_fade_palette();
     term_colour(C_ACCENT);
     term_printf("%s. %s", mood_name(mood_get()), voice(V_MOOD));
     term_newline();
+    prefs_keep();
 }
 
 static void cmd_sound(void)
@@ -343,21 +363,39 @@ static void cmd_sound(void)
     term_printf("%s, %u beats a minute%s", snd_pattern_name(), snd_tempo(),
                 snd_has_fm() ? ", through the fm chip" : ", through the speaker");
     term_newline();
+    prefs_keep();
 }
 
 static void cmd_quiet(void)
 {
     if (snd_enabled()) snd_toggle();
     say(voice(V_SOUND_OFF));
+    prefs_keep();
 }
 
 static void cmd_listen(void)
 {
-    snd_next_pattern();
+    int i, n = snd_pattern_count();
+    if (s_argc >= 2) {
+        for (i = 0; i < n; i++)
+            if (eq_ci(s_argv[1], snd_pattern_name_at(i))) break;
+        if (i == n) {
+            term_colour(C_DIM);
+            term_print("I know these: ");
+            for (i = 0; i < n; i++) {
+                if (i) term_print(", ");
+                term_print(snd_pattern_name_at(i));
+            }
+            term_newline();
+            return;
+        }
+        snd_set_pattern(i);
+    } else snd_next_pattern();
     if (!snd_enabled()) snd_toggle();
     term_colour(C_ACCENT);
     term_printf("%s.", snd_pattern_name());
     term_newline();
+    prefs_keep();
 }
 
 static void cmd_wide(void)
@@ -414,20 +452,36 @@ static void cmd_speed(void)
 
 static void cmd_wire(void)
 {
+    static const char *const facts[] = {
+        "port    COM1: address 3F8, IRQ 4, a 16550",
+        "speed   115200 baud, 8 data bits, no parity, 1 stop bit (8N1)",
+        "flow    none",
+        "cable   null modem (crossed), to the other computer's serial port",
+        "PC      tools/laptop/wire.py, or any terminal set as above",
+    };
+    u32 i;
     if (!serial_present()) {
         say("No serial port answers at COM1.");
         return;
     }
+    if (s_argc >= 2 && (eq_ci(s_argv[1], "on") || eq_ci(s_argv[1], "off"))) {
+        int on = eq_ci(s_argv[1], "on");
+        if (!on) say("The wire is off: nothing goes out, nothing is taken in.");
+        serial_wire(on);
+        if (on) say("The wire is on: this session goes down it, and it can type here.");
+        prefs_keep();
+        return;
+    }
     term_colour(C_TEXT);
-    term_printf("com1    3f8, irq4, 115200 8n1");
+    term_printf("wire    %s", serial_wire_on() ? "on" : "off");
     term_newline();
+    for (i = 0; i < sizeof facts / sizeof facts[0]; i++) { term_print(facts[i]); term_newline(); }
     term_printf("sent    %u bytes", serial_sent());
     term_newline();
     term_printf("got     %u bytes", serial_received());
     term_newline();
-    term_colour(C_DIM);
-    say_dim(serial_echo() ? "Everything here goes down the wire."
-                          : "The wire is quiet; nothing is mirrored.");
+    say_dim(serial_wire_on() ? "wire off closes it. On, it shows this session and can type here."
+                             : "wire on opens it: the session goes down it, and it can type here.");
 }
 
 static void cmd_disk(void)
@@ -437,7 +491,7 @@ static void cmd_disk(void)
     int i;
 
     term_colour(C_DIM);
-    say_dim("Asking the BIOS for sector 0...");
+    say_dim("Reading sector 0...");
 
     /* AH=02 read, AL=1 sector; CH=cylinder 0, CL=sector 1; DH=head 0,
      * DL=the drive we booted from.  Buffer at 0x7000:0000. */
@@ -445,7 +499,7 @@ static void cmd_disk(void)
 
     if (!r) {
         term_colour(C_ACCENT);
-        term_printf("The BIOS refused. Status %x", disk_last_status());
+        term_printf("The floppy refused. Status %x", disk_last_status());
         term_newline();
         return;
     }
@@ -458,7 +512,7 @@ static void cmd_disk(void)
     term_newline();
     if (buf[510] == 0x55 && buf[511] == 0xAA) {
         term_colour(C_BRIGHT);
-        say("That is our boot sector. The BIOS still answers.");
+        say("That is our boot sector. The floppy still answers.");
     } else {
         term_colour(C_ACCENT);
         say("That is not a boot sector. Something is wrong.");
@@ -467,12 +521,14 @@ static void cmd_disk(void)
 
 static void cmd_remember(void)
 {
+    int k;
     if (!store_ready()) { say("There is nowhere to write."); return; }
     if (!store_unsaved()) { say_dim("Already written down."); return; }
     term_colour(C_DIM);
     say_dim("Writing to the disk...");
-    if (store_save()) say("Kept.");
-    else say("The disk would not take it.");
+    k = store_save();                    /* -1: another floppy, and store.c said so */
+    if (k > 0) say("Kept.");
+    else if (!k) say("The disk would not take it.");
 }
 
 static void cmd_journal(void)
@@ -570,7 +626,7 @@ static void keyboard_lost(void)
     term_colour(C_DIM);
     term_print("Lost? ");
     term_colour(C_KEY);
-    term_print("Ctrl Shift F1");
+    term_print("Ctrl Shift F2");
     term_colour(C_DIM);
     term_print(" lists them, anywhere.");
     term_newline();
@@ -608,6 +664,7 @@ static void cmd_quirks(void)
     term_colour(C_ACCENT);
     say(term_quirks_on() ? "Let it do what it likes."
                          : "Held still.");
+    prefs_keep();
 }
 
 /* ---- what the video card says it can do -------------------------------
@@ -754,7 +811,7 @@ static void cmd_ip(void)
     } else if (s_argc >= 4) {
         if (!ip_parse(s_argv[1], &a) || !ip_parse(s_argv[2], &m) ||
             !ip_parse(s_argv[3], &g)) {
-            say("Three addresses: mine, the mask, the way out.");
+            say("Three addresses: mine, the mask, the gateway.");
             return;
         }
         ip_configure(a, m, g);
@@ -766,7 +823,7 @@ static void cmd_ip(void)
     term_printf("  (%s)", ip_how() == 2 ? "from the network" : "set by hand");
     term_newline();
     term_print("mask     "); print_ip(ip_netmask());  term_newline();
-    term_print("way out  "); print_ip(ip_gateway());  term_newline();
+    term_print("gateway  "); print_ip(ip_gateway());  term_newline();
     if (ip_dns()) { term_print("names    "); print_ip(ip_dns()); term_newline(); }
 }
 
@@ -1257,7 +1314,7 @@ static void cmd_net(void)
         term_printf("  (%s)", ip_how() == 2 ? "from the network" : "set by hand");
         term_newline();
         term_colour(C_TEXT);
-        term_print("way out  "); print_ip(ip_gateway()); term_newline();
+        term_print("gateway  "); print_ip(ip_gateway()); term_newline();
         if (ip_dns()) { term_print("names    "); print_ip(ip_dns()); term_newline(); }
     }
 }
@@ -1334,6 +1391,28 @@ static void cmd_wizard(void)
     wizard_gate(1);
 }
 
+/* Before leaving: the journal and the settings written down.  A floppy
+ * changed meanwhile, and not a FLOPOS one, is left alone, and that is
+ * said where it can be read (store.c says it in the shell). */
+static void write_down(int ozzy)
+{
+    if (!store_unsaved()) return;
+    if (ozzy) {
+        boot_step("Scribbling the day into the journal...");
+        boot_step("Tucking the settings under the floppy's pillow...");
+    } else {
+        say_dim("Writing things down first...");
+        screen_now();
+    }
+    while (store_save() < 0) {
+        int k;
+        if (ozzy) { boot_step(store_changed); boot_step(store_putback); }
+        else { say(store_putback); screen_now(); }
+        while ((k = ui_key()) != UK_ENTER && k != UK_ESC) delay_ms(10);
+        if (k == UK_ESC) break;
+    }
+}
+
 static void cmd_bye(void)
 {
     int ozzy;
@@ -1343,16 +1422,7 @@ static void cmd_bye(void)
     ozzy = leave_begin();                /* Ozzy sees you out              */
     if (ozzy) boot_step("Pinning the hour to the cork board...");
     clock_remember();                    /* for a clock with a flat battery */
-    if (store_unsaved()) {
-        if (ozzy) {
-            boot_step("Scribbling the day into the journal...");
-            boot_step("Tucking the settings under the floppy's pillow...");
-        } else {
-            say_dim("Writing things down first...");
-            screen_now();
-        }
-        store_save();
-    }
+    write_down(ozzy);
     if (ozzy) boot_step("Ozzy sees you out.");
     snd_silence();
     if (ozzy) leave_end(); else vga_fade_out(22);
@@ -1381,16 +1451,7 @@ static void cmd_reboot(void)
     screen_now();
     delay_ms(400);
     ozzy = leave_begin();
-    if (store_unsaved()) {
-        if (ozzy) {
-            boot_step("Scribbling the day into the journal...");
-            boot_step("Tucking the settings under the floppy's pillow...");
-        } else {
-            say_dim("Writing things down first...");
-            screen_now();
-        }
-        store_save();
-    }
+    write_down(ozzy);
     if (ozzy) {
         boot_step("Ozzy sees you out.");
         boot_step("Spinning the crystal back to the beginning.");
@@ -1400,40 +1461,40 @@ static void cmd_reboot(void)
 }
 
 static const Cmd s_cmds[] = {
-    { "whoami",  "who you are",                  cmd_whoami  },
-    { "look",    "what is around",               cmd_look    },
-    { "here",    "where you are",                cmd_here    },
-    { "mood",    "change the light",             cmd_mood    },
-    { "whaaat",  "whaaat",                       cmd_whaaat  },
-    { "listen",  "a different rhythm",           cmd_listen  },
+    { "apps",    "programs on the floppy",       cmd_apps    },
+    { "bye",     "write everything down and stop", cmd_bye   },
+    { "clock",   "where the time comes from",    cmd_clock   },
     { "gibson",  "keys that sound like a film",  cmd_gibson  },
-    { "sound",   "turn the sound on",            cmd_sound   },
+    { "clear",   "wipe the screen",              cmd_clear   },
+    { "help",    "this list",                    cmd_help    },
+    { "here",    "where you are",                cmd_here    },
+    { "journal", "what I have written down",     cmd_journal },
+    { "keyboard","which country's keys",         cmd_keyboard},
+    { "listen",  "a different rhythm",           cmd_listen  },
+    { "look",    "what is around",               cmd_look    },
+    { "mood",    "change the light",             cmd_mood    },
+    { "network", "how this machine is connected",cmd_network },
+    { "ping",    "is anybody out there",         cmd_ping    },
     { "quiet",   "turn the sound off",           cmd_quiet   },
     { "quirks",  "steady the text, or let it go",cmd_quirks  },
-    { "squint",  "fit more on the screen",       cmd_squint  },
-    { "keyboard","which country's keys",         cmd_keyboard},
-    { "screen",  "how big the picture is",       cmd_screen  },
-    { "wide",    "stop filling the screen",      cmd_wide    },
-    { "time",    "the hour, and how long awake", cmd_time    },
-    { "sys",     "what this machine is",         cmd_sys     },
-    { "goaway",  "wipe the screen",              cmd_clear   },
-    { "version", "which FLOPOS this is",         cmd_version },
-    { "help",    "this list",                    cmd_help    },
-    { "remember","write it all to the disk",     cmd_remember},
-    { "journal", "what I have written down",     cmd_journal },
-    { "network", "how this machine is connected",cmd_network },
-    { "clock",   "where the time comes from",    cmd_clock   },
-    { "apps",    "programs on the floppy",       cmd_apps    },
-    { "ping",    "is anybody out there",         cmd_ping    },
-    { "report",  "tell Claude how you are",      cmd_report  },
-    { "wizard",  "lock the screen behind a riddle", cmd_wizard },
-    { "bye",     "write everything down and stop", cmd_bye   },
     { "reboot",  "start the machine again",      cmd_reboot  },
+    { "remember","write it all to the disk",     cmd_remember},
+    { "report",  "tell Claude how you are",      cmd_report  },
+    { "screen",  "how big the picture is",       cmd_screen  },
+    { "sound",   "turn the sound on",            cmd_sound   },
+    { "squint",  "fit more on the screen",       cmd_squint  },
+    { "sys",     "what this machine is",         cmd_sys     },
+    { "time",    "the hour, and how long awake", cmd_time    },
+    { "version", "which FLOPOS this is",         cmd_version },
+    { "whaaat",  "whaaat",                       cmd_whaaat  },
+    { "whoami",  "who you are",                  cmd_whoami  },
+    { "wide",    "stop filling the screen",      cmd_wide    },
+    { "wizard",  "lock the screen behind a riddle", cmd_wizard },
 };
 
 #ifdef FLOPOS_TEST
 /* Test build only: damage the stack's tripwire (time.c), to see it stop. */
-static void cmd_tripwire(void) { *(volatile u32 *)0x00074000 = 0; }
+static void cmd_tripwire(void) { *(volatile u32 *)0x00075000 = 0; }
 
 /* ---- test build only: reproduce the freeze ---------------------------
  * Every freeze on the laptop was the same thing: a BIOS call that switches
@@ -1466,6 +1527,27 @@ static void cmd_stall(void)
     int i, raw = (s_argc >= 2 && eq_ci(s_argv[1], "raw"));
 
     if (!g_cpu_mhz) { say("No cycle counter to time it with."); return; }
+
+    /* `stall off`: interrupts held off for 150 ms, twenty times, as a long
+     * sum or a slow BIOS would; the clock is asked the time straight after
+     * each.  The timer never stopped, so no restart is right. */
+    if (s_argc >= 2 && eq_ci(s_argv[1], "off")) {
+        u32 r0 = clock_restarts(), k;
+        for (k = 0; k < 20; k++) {
+            u32 f;
+            (void)ms_now();              /* the clock looked just before, as busy code does */
+            f = irq_save();
+            t0 = tsc32();
+            while (tsc32() - t0 < g_cpu_mhz * 150000u) { }
+            irq_restore(f);
+            (void)ms_now();
+            delay_ms(3 + k % 4);
+        }
+        term_printf("off: %u restarts in 20 stalls (0 is right)", clock_restarts() - r0);
+        term_newline();
+        serial_printf("[stall] off: %u restarts in 20 stalls\n", clock_restarts() - r0);
+        return;
+    }
 
     for (i = 0; i < (int)sizeof spin; i++) code[i] = spin[i];
     code[0x20] = 0xCF;                              /* the bare IRET      */
@@ -1509,6 +1591,61 @@ static void cmd_stall(void)
  * them is in the list: they are questions I ask the machine, not words
  * anybody should have to wade through to find "look". */
 static void cmd_dsp(void) { audio_report(); }
+#if defined(FLOPOS_AB) || defined(FLOPOS_TEST)
+static void cmd_tone16(void) { audio_tone16(); }
+static void cmd_hush(void) { audio_quiet(); }
+static void cmd_mixtest(void) { audio_mixtest(); }
+static void cmd_bg4(void)
+{
+    extern int g_ab_bg4;
+    g_ab_bg4 = !g_ab_bg4;
+    serial_printf("[ab] background rows to memory %s bytes a store\n", g_ab_bg4 ? "4" : "8");
+    term_print(g_ab_bg4 ? "background: 4 bytes a store (old)" : "background: 8 bytes a store (new)");
+    term_newline();
+}
+#endif
+#ifdef FLOPOS_AB
+extern int g_ab_noexact, g_ab_ch3;
+static void cmd_exact(void)
+{
+    g_ab_noexact = !g_ab_noexact;
+    player_yield();                          /* the card closed now: the next track opens it so */
+    serial_printf("[ab] pitch converter %s\n", g_ab_noexact ? "OFF" : "on");
+    term_print(g_ab_noexact ? "pitch converter off; music stopped, play again" : "pitch converter on; music stopped, play again");
+    term_newline();
+}
+extern int g_ab_full44, g_ab_noblt;
+static void cmd_lift(void)
+{
+    extern int g_ab_nolift;
+    g_ab_nolift = !g_ab_nolift;
+    serial_printf("[ab] the ESS's 16 bits lifted off zero: %s\n", g_ab_nolift ? "off" : "on");
+    term_print(g_ab_nolift ? "lift: off" : "lift: on");
+}
+static void cmd_blt(void)
+{
+    g_ab_noblt = !g_ab_noblt;
+    serial_printf("[ab] screen to the card %s\n", g_ab_noblt ? "by the processor alone" : "with the drawing engine");
+    term_print(g_ab_noblt ? "screen: processor alone" : "screen: with the drawing engine");
+    term_newline();
+}
+static void cmd_full44(void)
+{
+    g_ab_full44 = !g_ab_full44;
+    player_yield();
+    serial_printf("[ab] music made at 22,050 goes to the card at %s\n", g_ab_full44 ? "44,100 (doubled)" : "22,050");
+    term_print(g_ab_full44 ? "22,050 music doubled to 44,100; play again" : "22,050 music at 22,050; play again");
+    term_newline();
+}
+static void cmd_dmach(void)
+{
+    g_ab_ch3 = !g_ab_ch3;
+    player_yield();
+    serial_printf("[ab] sound on DMA channel %u\n", g_ab_ch3 ? 3u : 1u);
+    term_print(g_ab_ch3 ? "DMA channel 3; music stopped, play again" : "DMA channel 1; music stopped, play again");
+    term_newline();
+}
+#endif
 
 static const Cmd s_diag[] = {
     { "vesa",    "what the video card can do",   cmd_vesa    },
@@ -1520,9 +1657,32 @@ static const Cmd s_diag[] = {
     { "dump",    "show me what is at an address",cmd_dump    },
     { "net",     "wake the network card up",     cmd_net     },
     { "dsp",     "the sound card's sample player", cmd_dsp   },
+    { "pull",    "a new build over the wire",    cmd_pull    },
+#if defined(FLOPOS_AB) || defined(FLOPOS_TEST)
+    { "tone16",  "a 16-bit tone, left, right, both", cmd_tone16 },
+    { "hushtest", "how quiet the card plays", cmd_hush },
+    { "mixtest", "which mixer input hums", cmd_mixtest },
+    { "cdcheck", "does the CD drive read music true", cmd_cdcheck },
+    { "vidprobe", "the screen chip's registers; copy speed", cmd_vidprobe },
+    { "bg4",     "background rows 4 or 8 bytes a store", cmd_bg4 },
+#endif
+#ifdef FLOPOS_AB
+    { "exact",   "pitch converter on/off",       cmd_exact   },
+    { "full44",  "22,050 music at 22,050 or 44,100", cmd_full44 },
+    { "blt",     "screen with the drawing engine or not", cmd_blt },
+    { "lift",    "music lifted off zero or not", cmd_lift },
+    { "dma",     "sound DMA channel 1/3",        cmd_dmach   },
+#endif
 #ifdef FLOPOS_TEST
     { "stall",   "reproduce the freeze",         cmd_stall   },
     { "tripwire","step on the stack's tripwire", cmd_tripwire },
+    { "floppycheck", "FLOPOS's floppy against the BIOS's", disk_selfcheck },
+    { "floppyturn", "the floppy as slow as a real one", fdc_turn },
+    { "floppyline", "the floppy's change line ignored", fdc_noline },
+    { "floppymute", "the floppy's controller unanswering", fdc_mute },
+    { "slowframes", "frames and music as slow as the laptop's", slow_frames },
+    { "pausecheck", "waits with frames in them", pause_check },
+    { "unpackspoil", "the next program's first unpack fails", unpack_spoil },
 #endif
     { "ip",      "where we think we are",        cmd_ip      },
     { "crypto",  "check the encryption code",    cmd_crypto  },
@@ -1717,6 +1877,15 @@ void shell_submit(const char *line)
      * keystroke -- only the finished line. */
     if (serial_present() && serial_echo())
         serial_printf("%s> %s\n", s_place, s_rawline);
+
+    /* A word that means another: never listed, never in help. */
+    {
+        static const char *const same_as[][2] = {
+            { "shutup", "quiet" },
+        };
+        for (i = 0; i < (int)(sizeof same_as / sizeof same_as[0]); i++)
+            if (eq_ci(s_argv[0], same_as[i][0])) { s_argv[0] = (char *)same_as[i][1]; break; }
+    }
 
     /* 0. "ping help": a few lines about a word, a program's included, if
      * HELP.TXT has them.  Otherwise the word gets "help" as usual. */

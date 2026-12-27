@@ -1,6 +1,6 @@
 /* rogueroom.c -- a script room that breaks the rules on purpose, one per
  * task, to see the kernel (src/kernel/room.c) hold.  Built in ROOM.BIN's
- * shape and put in its place on a scratch image by run.py.
+ * shape and put in its place on a scratch image by roomtest.py.
  *
  *   10  read the app's memory          16  run for ever (no engine to stop it)
  *   11  write its own code              17  point the door at its own code
@@ -60,6 +60,10 @@ void room_main(u32 len)
     case 17: req[0] = 'p'; req[1] = 'i'; req[2] = 'n'; req[3] = 'g'; sys(RS_DOOR, (u32)req, 4, ROOM_BASE + 0x40, 8); break;
     case 18: __asm__ __volatile__("int $0x81"); break;
     case 19: sys(99, 0, 0, 0, 0); break;
+    case 21: *(volatile u32 *)(ROOM_SONG + 8) = 0; break;           /* the music player's megabyte: not the room's */
+    case 22: sink = *(volatile u32 *)(ROOM_GAP1 - 8); break;
+    case 23: req[0] = 'p'; req[1] = 'i'; req[2] = 'n'; req[3] = 'g'; sys(RS_DOOR, (u32)req, 4, ROOM_SONG, 8); break;
+    case 24: sys(RS_DOOR, ROOM_SONG - 4, 8, (u32)got, sizeof got); break;
     case 20: {
         u32 n;
         req[0] = 'p'; req[1] = 'i'; req[2] = 'n'; req[3] = 'g';

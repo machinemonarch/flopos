@@ -145,13 +145,13 @@ def main():
             answer_the_wizard(mon)
             for name, keys in (
                 ("grid-1-close-frames", ["frames\n"]),
-                ("grid-2-close-help",   ["goaway\n", "help\n"]),
-                ("grid-3-close-sys",    ["goaway\n", "sys\n", "whoami\n",
+                ("grid-2-close-help",   ["clear\n", "help\n"]),
+                ("grid-3-close-sys",    ["clear\n", "sys\n", "whoami\n",
                                          "look\n", "version\n"]),
-                ("grid-4-card",         ["goaway\n", "card\n"]),
-                ("grid-5-roomy-frames", ["goaway\n", "squint\n",
+                ("grid-4-card",         ["clear\n", "card\n"]),
+                ("grid-5-roomy-frames", ["clear\n", "squint\n",
                                          "frames\n"]),
-                ("grid-6-roomy-help",   ["goaway\n", "help\n"]),
+                ("grid-6-roomy-help",   ["clear\n", "help\n"]),
             ):
                 for k in keys:
                     type_text(mon, k)

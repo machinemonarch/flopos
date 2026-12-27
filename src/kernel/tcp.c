@@ -46,32 +46,86 @@ enum { CLOSED, SYN_SENT, ESTAB, FIN_WAIT1, FIN_WAIT2, CLOSE_WAIT, LAST_ACK };
 #define OOO_MAX  8                       /* pieces held ahead of the next   */
 #define TX_SIZE  8192
 
-static int s_state;
-static u32 s_peer;
-static u16 s_lport, s_rport;
-static u32 s_iss, s_snd_una, s_snd_nxt;  /* our numbers                    */
-static u32 s_rcv_nxt;                    /* theirs                         */
-static u32 s_peer_win;
-static u32 s_peer_mss = 536;
-static int s_peer_fin;
+/* A conversation: all of it but the two buffers' bytes.  There is the
+ * open one, and one more that may be set aside while it has nothing to
+ * say (tcp_swap); the names below are the open one's. */
+typedef struct {
+    int state;
+    u32 peer;
+    u16 lport, rport;
+    u32 iss, snd_una, snd_nxt;           /* our numbers                    */
+    u32 rcv_nxt;                         /* theirs                         */
+    u32 peer_win, peer_mss;
+    int peer_fin;
+    u32 rx_in, rx_out;                   /* counters; the difference is held */
+    /* Pieces that came ahead of rcv_nxt, already in s_rx where they belong
+     * (a sequence number's place in s_rx never changes): sorted, apart. */
+    struct { u32 start, end; } ooo[OOO_MAX];
+    int nooo;
+    u32 last_seq;                        /* the piece that came most recently */
+    int sack_ok;                         /* they said they understand SACK   */
+    int tx_len;                          /* sent-unacked plus unsent       */
+    u32 rtx_at, rto;
+    int tries;
+    u32 probe_at, probe_gap;             /* asking a shut window: when next, how often */
+    u32 cwnd, ssthresh;
+    int dupacks, recovering;
+    u32 recover;                         /* fast recovery lasts until this is acknowledged */
+    u32 srtt, rttvar;                    /* in ms; 0 until the first sample */
+    int timing;
+    u32 time_seq, time_at;
+    u32 snd_max;                         /* the furthest ever sent: below it is a resend */
+    u32 heard;                           /* segments of theirs taken       */
+} Talk;
+static Talk s_talk, s_aside;
+/* And a third place, for the moment the kernel itself asks an authority
+ * whether a certificate still stands (revoke.c): the conversation just
+ * proved waits there (tcp_park) while the asking takes the open place and
+ * both buffers.  See held_input. */
+static Talk s_held;
+static int  s_held_missed;               /* pieces of theirs that came while it waited */
+static u8   s_held_fin;                  /* ... and their hang-up was among them */
+static u32  s_back_at;                   /* ... and when it came back for them */
+static u8   s_back;                      /* ... until the first of them is here again */
+#define s_state     s_talk.state
+#define s_peer      s_talk.peer
+#define s_lport     s_talk.lport
+#define s_rport     s_talk.rport
+#define s_iss       s_talk.iss
+#define s_snd_una   s_talk.snd_una
+#define s_snd_nxt   s_talk.snd_nxt
+#define s_rcv_nxt   s_talk.rcv_nxt
+#define s_peer_win  s_talk.peer_win
+#define s_peer_mss  s_talk.peer_mss
+#define s_peer_fin  s_talk.peer_fin
+#define s_rx_in     s_talk.rx_in
+#define s_rx_out    s_talk.rx_out
+#define s_ooo       s_talk.ooo
+#define s_nooo      s_talk.nooo
+#define s_last_seq  s_talk.last_seq
+#define s_sack_ok   s_talk.sack_ok
+#define s_tx_len    s_talk.tx_len
+#define s_rtx_at    s_talk.rtx_at
+#define s_rto       s_talk.rto
+#define s_tries     s_talk.tries
+#define s_probe_at  s_talk.probe_at
+#define s_probe_gap s_talk.probe_gap
+#define s_cwnd      s_talk.cwnd
+#define s_ssthresh  s_talk.ssthresh
+#define s_dupacks   s_talk.dupacks
+#define s_recovering s_talk.recovering
+#define s_recover   s_talk.recover
+#define s_srtt      s_talk.srtt
+#define s_rttvar    s_talk.rttvar
+#define s_timing    s_talk.timing
+#define s_time_seq  s_talk.time_seq
+#define s_time_at   s_talk.time_at
+#define s_snd_max   s_talk.snd_max
+#define s_heard     s_talk.heard
 static const char *s_why = "";
 
 static u8 *s_rx;                         /* RX_SIZE, above 1MB: see src/kernel/linker.ld */
-static u32 s_rx_in, s_rx_out;            /* counters; the difference is held */
-
-/* Pieces that came ahead of s_rcv_nxt, already in s_rx where they belong
- * (a sequence number's place in s_rx never changes): sorted, apart. */
-static struct { u32 start, end; } s_ooo[OOO_MAX];
-static int s_nooo;
-static u32 s_last_seq;                   /* the piece that came most recently */
-static int s_sack_ok;                    /* they said they understand SACK   */
-
 static u8 *s_tx;                         /* TX_SIZE, from s_snd_una onwards (on the heap) */
-static int s_tx_len;                     /* sent-unacked plus unsent       */
-
-static u32 s_rtx_at, s_rto;
-static int s_tries;
-static u32 s_probe_at, s_probe_gap;      /* asking a shut window: when next, how often */
 
 /* Not more than the way there can carry (RFC 5681): the congestion
  * window starts at three segments' worth, doubles each round trip while
@@ -81,13 +135,6 @@ static u32 s_probe_at, s_probe_gap;      /* asking a shut window: when next, how
  * twice (Karn), and the wait is the smoothed time plus four times its
  * wobble.  At least 200 ms, as Linux does -- the RFC's second is for
  * slower clocks than this one. */
-static u32 s_cwnd, s_ssthresh;
-static int s_dupacks, s_recovering;
-static u32 s_recover;                    /* fast recovery lasts until this is acknowledged */
-static u32 s_srtt, s_rttvar;             /* in ms; 0 until the first sample */
-static int s_timing;
-static u32 s_time_seq, s_time_at;
-static u32 s_snd_max;                   /* the furthest ever sent: below it is a resend */
 #define RTO_MIN 200
 #define RTO_MAX 8000
 
@@ -203,6 +250,7 @@ static int segment(u8 flags, u32 seq, const u8 *data, int len)
 }
 
 static void ack_now(void) { segment(F_ACK, s_snd_nxt, 0, 0); }
+static void idle(void);
 
 /* Send whatever is waiting and fits in what they will take. */
 static void output(void)
@@ -308,6 +356,123 @@ static void ooo_take(u32 *upto)
     }
 }
 
+/* The conversation set aside is idle: nothing is owed either way.  Asked
+ * whether we are still there (a keep-alive: a number already taken), it
+ * is told so.  Anything that is news -- their goodbye, more bytes -- and
+ * it is over: they are told that, once, and it is closed.  Their hang-up
+ * is believed at the exact number only, as the open one's is. */
+static __attribute__((optimize("Os"), noinline)) void aside_input(u32 from, const u8 *seg, int len)
+{
+    Talk open;
+    u32 seq = get32(seg + 4);
+    int hl = (seg[12] >> 4) * 4, old;
+    if (hl < 20 || hl > len || tcp_sum(from, ip_addr(), seg, len) != 0) return;
+    if (seg[13] & F_RST) { if (seq == s_aside.rcv_nxt) s_aside.state = CLOSED; return; }
+    old = before(seq, s_aside.rcv_nxt);
+    if (!old && !(seg[13] & (F_FIN | F_SYN)) && len == hl) return;   /* an acknowledgement, no more */
+    open = s_talk; s_talk = s_aside;
+    if (old) ack_now();
+    else { segment(F_RST | F_ACK, s_snd_nxt, 0, 0); s_state = CLOSED; }
+    s_aside = s_talk; s_talk = open;
+}
+
+/* The open conversation and the one set aside change places; either may
+ * be none.  Only while the open one has nothing to say or hear: all it
+ * sent acknowledged, all that came read, no goodbye.  0, and nothing
+ * changed, if it is not so. */
+__attribute__((optimize("Os"))) int tcp_swap(void)
+{
+    Talk k;
+    if (s_state != CLOSED && (s_state != ESTAB || s_peer_fin || s_tx_len || s_snd_una != s_snd_nxt ||
+                              s_rx_in != s_rx_out || s_nooo)) return 0;
+    k = s_talk; s_talk = s_aside; s_aside = k;
+    return 1;
+}
+
+/* ---- a conversation waiting while an authority is asked (revoke.c) ---------
+ * Idle like the set-aside one, but for seconds at most and with nothing
+ * of its own kept: no buffer, no timer.  So what the other end sends
+ * meanwhile -- a ticket that came late -- is not answered at all: to
+ * them it is a piece lost on the way, and their own resend brings it
+ * again once we are back.  Only their reset, at the exact number, is
+ * believed at once.  Their goodbye (a server that gives a connection
+ * which asks nothing a second and no more) is noted: tcp_unpark says so,
+ * and the call is made again instead of a request sent into nothing. */
+static __attribute__((optimize("Os"), noinline)) void held_input(u32 from, const u8 *seg, int len)
+{
+    int hl = (seg[12] >> 4) * 4;
+    u32 seq = get32(seg + 4);
+    if (hl < 20 || hl > len || tcp_sum(from, ip_addr(), seg, len) != 0) return;
+    if (seg[13] & F_RST) { if (seq == s_held.rcv_nxt) s_held.state = CLOSED; return; }
+    if (before(seq, s_held.rcv_nxt) || !((seg[13] & F_FIN) || len > hl)) return;
+    s_held_missed++;
+    if ((seg[13] & F_FIN) && seq - s_held.rcv_nxt <= RX_SIZE) s_held_fin = 1;
+}
+
+/* The open conversation steps aside so another can be opened; only while
+ * nothing is owed either way (as tcp_swap), and one at a time.  Pieces
+ * that came ahead of their turn are let go: they come again.  0, and
+ * nothing changed, if it cannot. */
+__attribute__((optimize("Os"))) int tcp_park(void)
+{
+    if (s_held.state != CLOSED || s_state != ESTAB || s_peer_fin || s_tx_len || s_snd_una != s_snd_nxt ||
+        s_rx_in != s_rx_out) return 0;
+    s_nooo = 0;
+    s_held = s_talk;
+    s_held_missed = 0;
+    s_held_fin = 0;
+    s_state = CLOSED;
+    return 1;
+}
+
+/* And back: whatever was opened meanwhile is closed, and the one that
+ * waited is the open one again.  If pieces of theirs went unanswered,
+ * they are told three times over where we stand, which every TCP takes
+ * as "that piece was lost, send it now" (RFC 5681 3.2) instead of
+ * waiting out its own clock.  0 if it ended while it waited; 2 if it is
+ * the open one again but they said goodbye meanwhile, so that nothing
+ * more can be asked of it. */
+__attribute__((optimize("Os"))) int tcp_unpark(void)
+{
+    int i;
+    if (s_state != CLOSED) tcp_close();
+    if (s_held.state == CLOSED) return 0;
+    s_talk = s_held;
+    s_held.state = CLOSED;
+    if (s_held_fin) return 2;
+    for (i = 0; s_held_missed && i < 3; i++) ack_now();
+    s_back = s_held_missed != 0;
+    s_back_at = ms_now();
+    return 1;
+}
+
+/* Bytes that came and are not read yet; with none, waits up to wait_ms
+ * for the first, or for the conversation to end. */
+__attribute__((optimize("Os"))) int tcp_pending(int wait_ms)
+{
+    u32 until = ms_now() + (u32)wait_ms;
+    for (;;) {
+        ip_poll();
+        if (s_rx_in != s_rx_out) return (int)(s_rx_in - s_rx_out);
+        if (s_state != ESTAB || s_peer_fin || !before(ms_now(), until) || net_stop_asked()) return 0;
+        idle();
+    }
+}
+
+/* Is the other end still there?  A keep-alive -- the last number they
+ * already have, no bytes -- which every TCP answers with where it stands
+ * (RFC 9293 3.8.4); asked twice in wait_ms.  1 if it answered. */
+__attribute__((optimize("Os"))) int tcp_alive(int wait_ms)
+{
+    u32 t0 = ms_now(), h = s_heard;
+    int asked = 0;
+    while (s_state == ESTAB && !s_peer_fin && s_heard == h && ms_now() - t0 < (u32)wait_ms && !net_stop_asked()) {
+        if (asked < 2 && ms_now() - t0 >= (u32)(asked * wait_ms / 2)) { segment(F_ACK, s_snd_nxt - 1, 0, 0); asked++; }
+        idle();
+    }
+    return s_state == ESTAB && !s_peer_fin && s_heard != h;
+}
+
 void tcp_input(u32 from, const u8 *seg, int len)
 {
     u32 seq, ack;
@@ -315,10 +480,20 @@ void tcp_input(u32 from, const u8 *seg, int len)
     int hl, dlen, ack_wanted = 0;
     const u8 *data;
 
-    if (len < 20 || s_state == CLOSED) return;
+    if (len < 20) return;
+    if (s_aside.state != CLOSED && from == s_aside.peer && get16(seg) == s_aside.rport && get16(seg + 2) == s_aside.lport) {
+        aside_input(from, seg, len);
+        return;
+    }
+    if (s_held.state != CLOSED && from == s_held.peer && get16(seg) == s_held.rport && get16(seg + 2) == s_held.lport) {
+        held_input(from, seg, len);
+        return;
+    }
+    if (s_state == CLOSED) return;
     if (from != s_peer || get16(seg) != s_rport || get16(seg + 2) != s_lport)
         return;
     if (tcp_sum(from, ip_addr(), seg, len) != 0) return;   /* damaged      */
+    s_heard++;
 
     seq = get32(seg + 4);
     ack = get32(seg + 8);
@@ -440,6 +615,10 @@ void tcp_input(u32 from, const u8 *seg, int len)
                 s_rx[(s_rx_in + off + i) & (RX_SIZE - 1)] = src[i];
             if (a == s_rcv_nxt) {
                 u32 upto = b;
+                if (s_back) {            /* the first of what it missed while it waited (tcp_unpark) */
+                    serial_printf("[tcp] back from waiting: %u missed, here again after %u ms\n", (u32)s_held_missed, ms_now() - s_back_at);
+                    s_back = 0;
+                }
                 ooo_take(&upto);
                 s_rx_in += upto - s_rcv_nxt;
                 s_rcv_nxt = upto;
@@ -471,7 +650,7 @@ static void idle(void)
     main_pump(0);
 }
 
-int tcp_connect(u32 to, u16 port, int wait_ms)
+__attribute__((optimize("Os"))) int tcp_connect(u32 to, u16 port, int wait_ms)   /* once a call: small */
 {
     u32 until, r;
 
@@ -486,6 +665,8 @@ int tcp_connect(u32 to, u16 port, int wait_ms)
         rand_bytes(b, 6);
         r = (u32)b[0] | (u32)b[1] << 8 | (u32)b[2] << 16 | (u32)b[3] << 24;
         s_lport = (u16)(49152 + (((u32)b[4] | (u32)b[5] << 8) & 0x3FFF));
+        while (s_lport == s_aside.lport || s_lport == s_held.lport)   /* never the set-aside one's, nor the waiting one's */
+            s_lport = (u16)(49152 + ((s_lport + 1) & 0x3FFF));
     }
     s_peer = to;
     s_rport = port;
@@ -493,6 +674,7 @@ int tcp_connect(u32 to, u16 port, int wait_ms)
     s_snd_una = s_iss;
     s_snd_nxt = s_snd_max = s_iss + 1;
     s_rcv_nxt = 0;
+    s_back = 0;
     s_peer_win = MSS;
     s_peer_mss = 536;
     s_peer_fin = 0;
@@ -519,7 +701,7 @@ int tcp_connect(u32 to, u16 port, int wait_ms)
     segment(F_SYN, s_iss, 0, 0);
 
     until = ms_now() + (u32)wait_ms;
-    while (s_state == SYN_SENT && before(ms_now(), until)) idle();
+    while (s_state == SYN_SENT && before(ms_now(), until) && !net_stop_asked()) idle();
 
     if (s_state == ESTAB) return 1;
     if (s_state == SYN_SENT) { s_why = "nobody answered"; s_state = CLOSED; }
@@ -540,7 +722,7 @@ int tcp_write(const u8 *data, int len)
         done += n;
         output();
         if (done < len) {
-            if (!before(ms_now(), until)) break;
+            if (!before(ms_now(), until) || net_stop_asked()) break;
             idle();
         }
     }
@@ -569,20 +751,23 @@ int tcp_read(u8 *buf, int max, int wait_ms)
         }
         if (s_peer_fin) return 0;
         if (s_state == CLOSED) return -2;
-        if (!before(ms_now(), until)) return -1;
+        if (!before(ms_now(), until) || net_stop_asked()) return -1;
         idle();
     }
 }
 
-void tcp_close(void)
+__attribute__((optimize("Os"))) void tcp_close(void)
 {
     u32 until = ms_now() + 3000;
 
     if (s_state == CLOSED || s_state == SYN_SENT) { s_state = CLOSED; return; }
 
-    /* Whatever is still waiting to go, then our end of the goodbye. */
-    while (s_tx_len && tcp_open() && before(ms_now(), until)) idle();
+    /* Whatever is still waiting to go, then our end of the goodbye --
+     * unless Esc asked to stop (conn.c): then it is a hang-up, said once,
+     * and nothing is waited for. */
+    while (s_tx_len && tcp_open() && before(ms_now(), until) && !net_stop_asked()) idle();
     if (s_state == CLOSED) return;
+    if (net_stop_asked()) { segment(F_RST | F_ACK, s_snd_nxt, 0, 0); s_state = CLOSED; return; }
 
     segment(F_FIN | F_ACK, s_snd_nxt, 0, 0);
     s_snd_nxt++;
@@ -590,7 +775,7 @@ void tcp_close(void)
     s_state = (s_state == CLOSE_WAIT) ? LAST_ACK : FIN_WAIT1;
     s_rtx_at = ms_now() + s_rto;
 
-    while (s_state != CLOSED && s_state != FIN_WAIT2 && before(ms_now(), until))
+    while (s_state != CLOSED && s_state != FIN_WAIT2 && before(ms_now(), until) && !net_stop_asked())
         idle();
     s_state = CLOSED;
 }

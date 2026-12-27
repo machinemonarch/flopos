@@ -127,6 +127,7 @@ static void ghash_bytes(u32 y[4], const u32 h[4], const u8 *p, u32 len)
     u8 blk[16];
     u32 i, j;
     for (i = 0; i < len; i += 16) {
+        if (!(i & 1023)) busy_breathe();     /* a record is up to 16 KB: the screen now and then */
         for (j = 0; j < 16; j++) blk[j] = (i + j < len) ? p[i + j] : 0;
         for (j = 0; j < 4; j++) y[j] ^= be32(blk + 4 * j);
         gf_mul(y, h);
@@ -161,6 +162,7 @@ static void gcm_ctr(const AesKey *rk, const u8 iv[12], const u8 *in, u8 *out, u3
 
     for (i = 0; i < 12; i++) ctr[i] = iv[i];
     for (i = 0; i < len; i += 16) {
+        if (!(i & 1023)) busy_breathe();
         ctr[12] = (u8)(n >> 24); ctr[13] = (u8)(n >> 16); ctr[14] = (u8)(n >> 8); ctr[15] = (u8)n;
         n++;
         encrypt_block(rk, ctr, ks);
@@ -263,6 +265,7 @@ void aes_cbc_encrypt(const u8 *key, int klen, const u8 iv[16], const u8 *in, u8 
     u32 i, j;
     expand(key, klen, &K);
     for (i = 0; i + 16 <= n; i += 16) {
+        if (!(i & 1023)) busy_breathe();
         for (j = 0; j < 16; j++) x[j] = in[i + j] ^ prev[j];
         encrypt_block(&K, x, out + i);
         prev = out + i;
@@ -277,6 +280,7 @@ void aes_cbc_decrypt(const u8 *key, int klen, const u8 iv[16], const u8 *in, u8 
     expand(key, klen, &K);
     for (j = 0; j < 16; j++) prev[j] = iv[j];
     for (i = 0; i + 16 <= n; i += 16) {
+        if (!(i & 1023)) busy_breathe();     /* the screen and network now and then */
         for (j = 0; j < 16; j++) cur[j] = in[i + j];
         decrypt_block(&K, cur, x);
         for (j = 0; j < 16; j++) { out[i + j] = x[j] ^ prev[j]; prev[j] = cur[j]; }

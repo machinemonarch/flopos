@@ -147,6 +147,7 @@ void pbkdf2_sha256(const u8 *pw, u32 plen, const u8 *salt, u32 slen, u32 iters, 
     c = outer; sha256_update(&c, t, 32); sha256_final(&c, u);
     for (i = 0; i < 32; i++) out[i] = u[i];
     for (n = 1; n < iters; n++) {
+        if (!(n & 15)) busy_breathe();       /* the screen and network now and then */
         c = in;    sha256_update(&c, u, 32); sha256_final(&c, t);
         c = outer; sha256_update(&c, t, 32); sha256_final(&c, u);
         for (i = 0; i < 32; i++) out[i] ^= u[i];

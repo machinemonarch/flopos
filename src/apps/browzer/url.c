@@ -11,6 +11,7 @@
  * ===========================================================================
  */
 #include "web.h"
+#pragma GCC optimize("Os")       /* small over fast: an address at a time, the network is the wait */
 
 static int lower_eq(const char *a, const char *b, int n)
 {

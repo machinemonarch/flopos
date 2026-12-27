@@ -27,8 +27,16 @@ typedef struct {
 
 typedef u32 __attribute__((may_alias, aligned(1))) bits_u32;
 
-/* Four bytes as a number, first byte highest; and first byte lowest. */
-static inline u32 bits_be32(const u8 *p) { return __builtin_bswap32(*(const bits_u32 *)p); }
+/* Four bytes as a number, first byte highest; and first byte lowest.
+ * BSWAP said outright: built for the 386, gcc would turn the bytes round
+ * with two XCHGs of byte registers and a ROL, none of which pair on a
+ * Pentium, where BSWAP (the 486's and the Pentium's) is one instruction. */
+static inline u32 bits_be32(const u8 *p)
+{
+    u32 v = *(const bits_u32 *)p;
+    __asm__("bswap %0" : "+r"(v));
+    return v;
+}
 static inline u32 bits_le32(const u8 *p) { return *(const bits_u32 *)p; }
 
 static inline void bits_init(Bits *b, const u8 *buf, u32 bytes)

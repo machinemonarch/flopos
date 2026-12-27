@@ -282,6 +282,44 @@ static void letter(int c)
     s_word[s_wn++] = c;
 }
 
+/* The piece he begins a riddle with: "?" alone.  -1 in a model that
+ * was never taught riddles. */
+static int qmark(void)
+{
+    int i;
+    for (i = 1; i < W.V; i++) if (W.voc[i][0] == 1 && W.voc[i][1] == '?') return i;
+    return -1;
+}
+
+/* A riddle of his own, for the gate: he is started on the "?" his
+ * riddles begin with, which is left unsaid.  between runs between his
+ * layers (the boot screen's, or the main loop's).  0 if he can't, or what
+ * came out does not end like a question or a sentence. */
+int wizsay_riddle(char *out, int cap, void (*between)(void))
+{
+    int q = qmark(), n = 0, id, i;
+    u32 t0 = ms_now();
+    const float *z;
+    if (!W.ok || q < 0 || cap < 24) return 0;
+    wiz_begin();
+    if (!wiz_next(0, between)) return 0;
+    z = wiz_next(q, between);
+    while (z) {
+        const u8 *p;
+        u32 r;
+        rand_bytes((u8 *)&r, 4);
+        id = wiz_pick(z, (float)(r >> 8) * (1.0f / 16777216.0f));
+        if (id == 0) break;
+        p = wiz_piece(id);
+        for (i = 1; i <= p[0]; i++)
+            if (p[i] != '@' && n < cap - 1 && (n || p[i] != ' ')) out[n++] = (char)p[i];
+        z = wiz_next(id, between);
+    }
+    out[n] = 0;
+    serial_printf("[wizard] riddle, %d pieces, %u ms\n", W.t, ms_now() - t0);
+    return n >= 20 && (out[n - 1] == '?' || out[n - 1] == '.');
+}
+
 /* One line from him, written as he thinks of it, with the typed word put
  * wherever he means it.  0 if he isn't here or had nothing to say. */
 int wizsay(const char *typed)
@@ -309,6 +347,7 @@ int wizsay(const char *typed)
         id = wiz_pick(z, (float)(r >> 8) * (1.0f / 16777216.0f));
         if (id == 0) break;
         p = wiz_piece(id);
+        if (!said && id == qmark()) { said = 1; continue; }   /* a riddle's mark: unsaid */
         for (i = 1; i <= p[0]; i++) {
             if (p[i] == '@') {
                 const char *t = typed;

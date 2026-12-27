@@ -21,7 +21,8 @@
  * How far to trust the network beyond that is a setting (the clock menu,
  * clockui.c, kept in STATE.BIN): signed only; signed, then plain NTP from
  * the time server the local network names (DHCP); or signed, then any.
- * Asked when the network comes up.  The key exchange is never made while
+ * Asked at the first connection after an address came (conn.c), all of it
+ * within 45 seconds.  The key exchange is never made while
  * an app has its connection open (there is only the one).
  * ===========================================================================
  */
@@ -39,6 +40,7 @@ const char *conn_why(void);
 static const char *const s_default[3] = { "nts.netnod.se", "ptbtime1.ptb.de", "ptbtime2.ptb.de" };
 static char s_srv[3][64];                /* the signed servers, in order   */
 static int  s_trust = 1, s_loaded;
+static u32  s_zone;                      /* quarter hours from Sweden's winter time, signed, in the low byte; 256: no summer time */
 static char s_source[80];                /* where the time last came from  */
 #define KE_PORT  4460
 #define AEAD_SIV 15                      /* AEAD_AES_SIV_CMAC_256          */
@@ -80,7 +82,9 @@ static int key_exchange(const char *host)
     s_ncookies = 0; s_host[0] = 0; s_port = 123;
     tls_check(1);                                    /* always proved, whatever an app chose */
     tls_alpn("ntske/1");
+    revoke_clock(1);                                 /* its certificate's standing cannot be held against a clock not yet set */
     got = conn_open(host, KE_PORT, 1, 0);
+    revoke_clock(0);
     tls_alpn("");
     tls_check(was);
     if (!got) { serial_printf("[clock] %s: no signed time (%s)\n", host, conn_why()); return 0; }
@@ -216,7 +220,7 @@ static void load(void)
     int i, k;
     if (s_loaded) return;
     s_loaded = 1;
-    if (store_clockset_get(&t, s_srv) && t <= 2) { s_trust = (int)t; return; }
+    if (store_clockset_get(&t, s_srv) && (t & 255) <= 2) { s_trust = (int)(t & 255); s_zone = t >> 8; return; }
     s_trust = 1;
     for (i = 0; i < 3; i++) {
         for (k = 0; s_default[i][k]; k++) s_srv[i][k] = s_default[i][k];
@@ -225,6 +229,8 @@ static void load(void)
 }
 
 int nts_trust(void) { load(); return s_trust; }
+u32 nts_zone(void) { load(); return s_zone; }
+void nts_zone_set(u32 z) { s_zone = z; }      /* kept by the next nts_settings */
 const char *nts_server(int i) { load(); return i >= 0 && i < 3 ? s_srv[i] : ""; }
 const char *nts_source(void) { return s_source; }
 
@@ -238,7 +244,7 @@ int nts_settings(int trust, const char server[3][64])
         s_srv[i][k] = 0;
     }
     s_ncookies = 0;                              /* other servers: a fresh exchange */
-    return store_clockset_set((u32)s_trust, s_srv);
+    return store_clockset_set((u32)s_trust | s_zone << 8, s_srv);
 }
 
 /* Plain NTP, unsigned, from one server: the time it says, or 0.  Its
@@ -264,19 +270,48 @@ static void source(const char *what, u32 ip, const char *how)
     else fmt_str(s_source, sizeof s_source, "%u.%u.%u.%u, %s", ip >> 24, (ip >> 16) & 255, (ip >> 8) & 255, ip & 255, how);
 }
 
+/* All of it within 45 seconds, whatever the servers do: every network
+ * wait on the way gives up at that time (conn.c), and no further server
+ * is tried after it, or after an Esc. */
+#define ASK_MS 45000u
+static u32 ask_all(void);
 u32 nts_time(void)
+{
+    u32 t, t0 = ms_now();
+    net_give_up_at(t0 + ASK_MS);
+    t = ask_all();
+    net_give_up_at(0);
+    if (!t && ms_now() - t0 >= ASK_MS) {
+        serial_printf("[clock] gave up after %u s\n", ASK_MS / 1000);
+        fmt_str(s_source, sizeof s_source, "nothing answered within %u seconds", ASK_MS / 1000);
+    }
+    return t;
+}
+
+static u32 ask_all(void)
 {
     u32 t;
     int s;
     load();
     if (!conn_busy())
-        for (s = 0; s < 3; s++) {
+        for (s = 0; s < 3 && !net_stop_asked(); s++) {
             if (!s_srv[s][0]) continue;
-            if (!s_ncookies && !key_exchange(s_srv[s])) continue;
+            if (!s_ncookies && !key_exchange(s_srv[s])) {
+                if (g_esc_hit || serial_esc()) { fmt_str(s_source, sizeof s_source, "stopped"); return 0; }
+                continue;
+            }
             t = ask_time();
+            /* The server's certificate was found to stand by answers judged
+             * by their own dates (revoke.c): the time it gives must fall
+             * inside those dates, or neither is believed. */
+            if (t && !revoke_clock_ok(t)) {
+                serial_printf("[clock] %s: its time is outside the dates of the proof that its certificate stands; not believed\n", s_srv[s]);
+                t = 0;
+            }
             if (t) { source(s_srv[s], 0, "signed"); return t; }
             s_ncookies = 0;                              /* a fresh exchange next time */
         }
+    if (net_stop_asked()) return 0;
     if (s_trust >= 1 && ip_ntp_server()) {               /* the local network's own */
         t = plain_time(ip_ntp_server());
         if (t) { source(0, ip_ntp_server(), "the network's own, not signed"); return t; }

@@ -42,3 +42,4 @@ logs/
 
 # Python's compiled copies of the test tools.
 __pycache__/
+TESTLIST.md

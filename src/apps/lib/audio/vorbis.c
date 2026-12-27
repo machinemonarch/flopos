@@ -13,7 +13,8 @@
  *   then an inverse MDCT, a window, and overlap with the block before.
  *
  * Mono, by adding the channels' spectra before the transform -- it is
- * linear, so that is the same as mixing afterwards, and it runs once.  At
+ * linear, so that is the same as mixing afterwards, and it runs once; in
+ * stereo, two channels each through their own.  At
  * 44.1 and 48 kHz it works at half rate: the transform is half the size,
  * on the lower half of the spectrum, giving 22 or 24 kHz.  The transform is
  * in mdct.c; everything else is here, from the specification.  A new
@@ -31,7 +32,10 @@ void *memcpy(void *d, const void *s, u32 n);
 #define MAXCH 8
 
 /* ---- memory: set up once per stream, out of one pool ------------------------- */
-static u8  s_pool[896u << 10];             /* the largest setups seen need under 512 KB */
+#ifndef VORBIS_POOL
+#define VORBIS_POOL (896u << 10)             /* the music player's box makes do with less */
+#endif
+static u8  s_pool[VORBIS_POOL];            /* the largest setups seen need under 512 KB */
 static u32 s_pool_used;
 static void *take(u32 n)
 {
@@ -455,13 +459,15 @@ static struct {
     int opus_seen;                       /* packets before music came       */
     int opus_speech;                     /* none came: speech, which is not read */
     int skip;                            /* Opus's pre-skip still to drop   */
+    int preskip;                         /* and as OpusHead said it, at 48 kHz */
     u32 serial;
-    float *prev;                          /* the last block, windowed         */
+    float *prev, *prev2;                  /* the last block, windowed (the right's: prev2) */
+    int two;                              /* stereo: left and right by turns  */
     float *slope[2];                      /* the window's rising edges, worked out once */
     int    slope_n[2];
     int prev_n, have_prev;
     float *vec[MAXCH];
-    s16 out[16384];
+    s16 out[32768];                       /* in stereo, a FLAC frame of 16384 pairs */
     int out_n, out_at;
     /* Ogg: a packet being put together from page segments */
     u8  pkt[65536];
@@ -547,6 +553,7 @@ static int setup_main(const u8 *p, int len)
         if (!V.vec[i]) return 0;
     }
     V.prev = (float *)take((u32)V.bs[1] * 4);
+    V.prev2 = (float *)take((u32)V.bs[1] * 4);
     if (!V.prev) return 0;
     /* The window's edges come in only two lengths, half a short block and
      * half a long one (at half rate, half that): worked out here once, not
@@ -573,7 +580,7 @@ static void audio_packet(const u8 *p, int len)
     static float spec[4096], mix[4096], tbuf[8192], fl[4096];
     static int Y[MAXCH][66], nonzero[MAXCH], skip[MAXCH];
     const Mapping *m;
-    int mode, blk, n, prevw = 0, nextw = 0, c, i, s, half, n2, use;
+    int mode, blk, n, prevw = 0, nextw = 0, c, i, s, half, n2, use, k;
     float *vv[MAXCH];
 
     s_bp = p; s_bpos = 0; s_bend = (u32)len * 8; s_eop = 0;
@@ -609,46 +616,51 @@ static void audio_packet(const u8 *p, int len)
         }
     }
 
-    /* Floor times residue, all channels added: the mono spectrum.  At half
-     * rate only the lower half of it is wanted. */
+    /* Floor times residue, all channels added: the mono spectrum (in
+     * stereo, each side its own).  At half rate only the lower half of it
+     * is wanted. */
     n2 = V.half ? n / 2 : n;                       /* the transform's size   */
     use = n2 / 2;
-    for (i = 0; i < use; i++) mix[i] = 0;
-    for (c = 0; c < V.ch; c++) {
-        if (!nonzero[c]) continue;
-        floor_curve(&V.floors[m->sfloor[m->mux[c]]], Y[c], fl, use);
-        for (i = 0; i < use; i++) mix[i] += fl[i] * V.vec[c][i];
-    }
-    for (i = 0; i < use; i++) spec[i] = mix[i] / (float)V.ch;
-    imdct(spec, tbuf, n2);
-
-    /* The window: its left and right edges follow the blocks on either side. */
-    {
-        int bs0 = V.half ? V.bs[0] / 2 : V.bs[0];
-        int ln = blk && !prevw ? bs0 / 2 : n2 / 2, rn = blk && !nextw ? bs0 / 2 : n2 / 2;
-        int ls = n2 / 4 - ln / 2, rs = n2 * 3 / 4 - rn / 2;
-        const float *lw = ln == V.slope_n[0] ? V.slope[0] : V.slope[1];
-        const float *rw = rn == V.slope_n[0] ? V.slope[0] : V.slope[1];
-        for (i = 0; i < ls; i++) tbuf[i] = 0;
-        for (; i < ls + ln; i++) tbuf[i] *= lw[i - ls];
-        for (i = rs; i < rs + rn; i++) tbuf[i] *= rw[rs + rn - 1 - i];
-        for (; i < n2; i++) tbuf[i] = 0;
-    }
-
-    /* Overlap with the block before: from its centre to this one's. */
     V.out_n = 0; V.out_at = 0;
-    if (V.have_prev) {
-        int pn = V.prev_n, R = pn / 4 + n2 / 4, k;
-        if (R > (int)(sizeof V.out / sizeof V.out[0])) R = (int)(sizeof V.out / sizeof V.out[0]);
-        for (k = 0; k < R; k++) {
-            int pi = pn / 2 + k, ci = k - pn / 4 + n2 / 4;
-            float v = (pi < pn ? V.prev[pi] : 0) + (ci >= 0 && ci < n2 ? tbuf[ci] : 0);
-            v *= 32767.0f * AUDIO_HEADROOM;
-            V.out[k] = (s16)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : (int)v);
+    for (k = 0; k < (V.two ? 2 : 1); k++) {
+        float *prev = k ? V.prev2 : V.prev;
+        for (i = 0; i < use; i++) mix[i] = 0;
+        for (c = 0; c < V.ch; c++) {
+            if (!nonzero[c] || (V.two && c != k)) continue;
+            floor_curve(&V.floors[m->sfloor[m->mux[c]]], Y[c], fl, use);
+            for (i = 0; i < use; i++) mix[i] += fl[i] * V.vec[c][i];
         }
-        V.out_n = R;
+        for (i = 0; i < use; i++) spec[i] = V.two ? mix[i] : mix[i] / (float)V.ch;
+        imdct(spec, tbuf, n2);
+
+        /* The window: its left and right edges follow the blocks on either side. */
+        {
+            int bs0 = V.half ? V.bs[0] / 2 : V.bs[0];
+            int ln = blk && !prevw ? bs0 / 2 : n2 / 2, rn = blk && !nextw ? bs0 / 2 : n2 / 2;
+            int ls = n2 / 4 - ln / 2, rs = n2 * 3 / 4 - rn / 2;
+            const float *lw = ln == V.slope_n[0] ? V.slope[0] : V.slope[1];
+            const float *rw = rn == V.slope_n[0] ? V.slope[0] : V.slope[1];
+            for (i = 0; i < ls; i++) tbuf[i] = 0;
+            for (; i < ls + ln; i++) tbuf[i] *= lw[i - ls];
+            for (i = rs; i < rs + rn; i++) tbuf[i] *= rw[rs + rn - 1 - i];
+            for (; i < n2; i++) tbuf[i] = 0;
+        }
+
+        /* Overlap with the block before: from its centre to this one's
+         * (in stereo, every other sample, the left first). */
+        if (V.have_prev) {
+            int pn = V.prev_n, R = pn / 4 + n2 / 4, j, step = V.two ? 2 : 1;
+            if (R * step > (int)(sizeof V.out / sizeof V.out[0])) R = (int)(sizeof V.out / sizeof V.out[0]) / step;
+            for (j = 0; j < R; j++) {
+                int pi = pn / 2 + j, ci = j - pn / 4 + n2 / 4;
+                float v = (pi < pn ? prev[pi] : 0) + (ci >= 0 && ci < n2 ? tbuf[ci] : 0);
+                v *= 32767.0f * AUDIO_HEADROOM;
+                V.out[j * step + k] = (s16)(v > 32767.0f ? 32767 : v < -32768.0f ? -32768 : (int)v);
+            }
+            V.out_n = R * step;
+        }
+        for (i = 0; i < n2; i++) prev[i] = tbuf[i];
     }
-    for (i = 0; i < n2; i++) V.prev[i] = tbuf[i];
     V.prev_n = n2;
     V.have_prev = 1;
 }
@@ -666,7 +678,7 @@ static int packet(const u8 *p, int len)
         return 1;
     }
     if (V.flac) {
-        if (len >= 2 && p[0] == 0xFF && (p[1] & 0xFE) == 0xF8) { V.out_n = flac_one(p, (u32)len, V.out); V.out_at = 0; }
+        if (len >= 2 && p[0] == 0xFF && (p[1] & 0xFE) == 0xF8) { V.out_n = flac_one(p, (u32)len, V.out, V.two); V.out_at = 0; }
         return 1;
     }
     /* Ogg Opus (RFC 7845): "OpusHead" (version, channels, pre-skip, rate,
@@ -676,7 +688,8 @@ static int packet(const u8 *p, int len)
         p[5] == 'e' && p[6] == 'a' && p[7] == 'd') {
         if ((p[8] >> 4) || p[9] < 1 || p[9] > 2 || p[18] != 0) return 0;
         V.opus = 1; V.ch = p[9]; V.half = OPUS_HALF; V.rate = 48000; V.kbps = 0; V.headers = 2;
-        V.skip = ((int)p[10] | (int)p[11] << 8) >> V.half;
+        V.preskip = (int)p[10] | (int)p[11] << 8;
+        V.skip = V.preskip >> V.half;
         opus_start(V.half);
         return 1;
     }
@@ -688,9 +701,12 @@ static int packet(const u8 *p, int len)
             if (opus_playable(p, len)) V.opus = 2;
             else if (++V.opus_seen >= 150) { V.opus = 2; V.opus_speech = 1; }
         }
-        V.out_n = opus_packet(p, len, V.out);
+        V.out_n = opus_packet(p, len, V.out, V.two);
         V.out_at = 0;
-        if (V.skip) { int k = V.skip < V.out_n ? V.skip : V.out_n; V.out_at = k; V.skip -= k; }
+        if (V.skip) {                    /* in stereo, the pre-skip is in pairs */
+            int per = V.two ? 2 : 1, k = V.skip * per < V.out_n ? V.skip * per : V.out_n;
+            V.out_at = k; V.skip -= k / per;
+        }
         return 1;
     }
     if (V.headers < 3) {
@@ -784,7 +800,8 @@ static int next_packet(void)
 static int vorbis_decode(Decoder *d, AudioIn *in, s16 *out, int max)
 {
     int n = 0;
-    (void)d;
+    V.two = d->stereo && V.ch == 2;
+    if (d->stereo) max &= ~1;            /* stereo: whole pairs */
     while (n < max) {
         int r;
         if (V.out_at < V.out_n) {
@@ -803,25 +820,38 @@ static int vorbis_decode(Decoder *d, AudioIn *in, s16 *out, int max)
 
 /* Ready when the three headers have been read, which takes the first page
  * or two. */
+__attribute__((optimize("Os")))   /* small over fast: once a file */
 int vorbis_open(AudioIn *in, Decoder *d)
 {
-    u32 keep = in->pos;
-    fresh();
-    s_nseg = s_seg = 0;
-    V.serial = 0;
+    u32 keep = in->pos, at = hunt_at(in, 3);
+    in->hunt = 0;                        /* (kept again only by running out) */
+    if (at != keep)
+        in->pos = at;                    /* on from where the last try ran out, what it read kept */
+    else {
+        fresh();
+        s_nseg = s_seg = 0;
+        V.serial = 0;
+    }
     while (V.headers < 3 || V.opus == 1) {      /* Opus: and on to its music */
         int r = next_packet();
         if (r == AUDIO_BAD) return 0;
         if (r) continue;
         r = load_page(in);
-        if (r == AUDIO_MORE) { in->pos = keep; fresh(); s_nseg = 0; return AUDIO_MORE; }
+        if (r == AUDIO_MORE) {
+            hunt_keep(in, 3, keep, in->pos);
+            in->pos = keep;
+            return AUDIO_MORE;
+        }
         if (r != 1) return 0;
     }
     if (V.opus_speech) return 0;
     d->kind = V.flac ? "FLAC" : V.opus ? "Opus" : "Vorbis";
     d->rate = V.half ? V.rate / 2 : V.rate;
     d->channels = V.ch;
+    d->can_stereo = V.ch == 2;
     d->kbps = V.kbps;
+    d->gran_rate = (u32)V.rate;          /* Opus: always 48,000, less its pre-skip */
+    d->gran_skip = V.opus ? (u32)V.preskip : 0;
     d->decode = vorbis_decode;
     return 1;
 }

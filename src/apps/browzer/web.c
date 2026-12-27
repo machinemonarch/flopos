@@ -7,9 +7,10 @@
  *
  * HTTP is text over a TCP (or TLS) conversation: a line saying what you
  * want, a few lines about yourself, a blank line.  The answer is the same
- * shape the other way, then the page.  This asks in HTTP/1.0 on purpose:
- * a 1.0 server sends the page plainly and hangs up when it is finished,
- * so "the page" is simply everything until the line goes quiet.
+ * shape the other way, then the page.  Pages are asked for in HTTP/1.1,
+ * read to the end their length or their chunks say, and the connection
+ * is kept for the next fetch from the same site (see "one connection
+ * kept").  Forms and sound files are asked in 1.0 and hung up after.
  *
  * A page is mostly HTML, which is not for reading, so it goes through a
  * small reader on the way: tags dropped, scripts and styles skipped whole,
@@ -27,6 +28,7 @@
  */
 #include "dom.h"
 #include "../sdk/gen/app_glyphs.h"
+#include "html.h"
 
 /* A line down the serial cable, if there is one. */
 static void wire_clean(char *line)
@@ -69,7 +71,7 @@ static int out_width(void) { return s_pg ? s_pg->width : term_cols() - 1; }
 static void tls_note(const char *t)
 {
     if (!t) return;
-    note(t, C_DIM);
+    note(t, C_BUSY);
     if (!s_pg) main_pump(1);
 }
 
@@ -107,6 +109,7 @@ static void out_char(int ch, u8 col, u16 link) { out_char_at(ch, col, link, 0); 
 static int s_select, s_opt;              /* a list being read (below)       */
 static void table_drop(Page *pg);
 
+static int s_rerender;
 void page_clear(Page *pg)
 {
     Page *keep = s_pg;
@@ -114,7 +117,7 @@ void page_clear(Page *pg)
     s_pg = pg;
     pg->lines = 1;
     pg->col = 0;
-    pg->full = 0;
+    pg->full = 0; pg->cut = 0;
     page_line_clear(0);
     pg->nlinks = 0;
     pg->hpool[0] = 0;                    /* offset 0: no address (a field's link) */
@@ -131,22 +134,15 @@ void page_clear(Page *pg)
     pg->refresh = 0;
     pg->refresh_url[0] = 0;
     pg->gen++;
+    if (!s_rerender) pic_forget();       /* a new page: its pictures are fetched afresh */
     pg->secure = 0;
     pg->pq = 0;
     s_pg = keep;
 }
 
 /* ---- turning HTML into lines --------------------------------------------- */
-enum { H_TEXT, H_TAG, H_SKIP, H_ENT };
-enum { A_NONE, A_NAME, A_EQ, A_VAL, A_QVAL };
-
 static int  s_html;
-static int  s_hstate;
-static char s_tag[12];
-static int  s_tag_len, s_tag_close, s_tag_done;
-static char s_skip_until[10];
-static char s_ent[10];
-static int  s_ent_len;
+static Html s_h;                         /* the tags and the text (lib/html) */
 static u16  s_word[80];
 static u8   s_word_col[80];
 static u8   s_word_at[80];
@@ -170,18 +166,16 @@ static u16  s_linkid;
 static u32  s_cp, s_cp_left;
 
 /* Attributes: only href and alt are kept. */
-static int  s_astate;
-static char s_aname[12];
-static int  s_aname_len;
-static char s_quote;
 static char s_href[PAGE_HREF_MAX];
 
 /* Forms: the attributes a field needs, the form being read, and the text
  * area or button being read, if any.  A value can be long -- a page may
- * keep a whole conversation in a hidden field -- so it has room. */
-#define VAL_MAX 32768
-static char s_action[PAGE_HREF_MAX], s_method[8], s_type[12], s_fname[64], s_size[6];
-static char s_val[VAL_MAX];
+ * keep a whole conversation in a hidden field -- so it is read straight
+ * into the page's pool, past what is used (VAL_GAP on, leaving room for
+ * the field's name in front), where add_field finds it. */
+#define VAL_GAP 64
+static char s_action[PAGE_HREF_MAX], s_method[8], s_type[12], s_fname[64], s_size[6], s_enctype[24];
+static char s_val_small[256], *s_val = s_val_small;
 static int  s_has_val;
 static int  s_form = -1, s_area = -1, s_area_w, s_button = -1, s_area_fresh;
 static int  s_select = -1;               /* the <select> being read; -2 one with no room */
@@ -192,8 +186,6 @@ static char s_alt[60];
 static char s_equiv[16], s_content[PAGE_HREF_MAX + 32], s_src[PAGE_HREF_MAX];   /* meta, frames */
 static int  s_refresh_go;                 /* a refresh of 0 s elsewhere: stop reading */
 static char s_wattr[8], s_hattr[8];      /* an image's width and height    */
-static char *s_aval;
-static int  s_aval_len, s_aval_max;
 
 static u8 colour_now(void)
 {
@@ -253,25 +245,7 @@ static void push(int g, u8 col)
     if (s_word_len == (int)(sizeof s_word / sizeof *s_word)) { s_word_cont = 1; flush_word(); s_word_cont = 0; }
 }
 
-static int glyph_for(u32 c)
-{
-    int f = (c >= 0x80) ? a_from_unicode(c) : 0;
-    if (f && (f < A_CH_WIDE || a_drawable((unsigned)f))) return f;   /* the font has it */
-    switch (c) {
-    case 0xE3: case 0xE6: return 'a';    case 0xC3: case 0xC6: return 'A';
-    case 0xF5: case 0xF8: return 'o';    case 0xD5: case 0xD8: return 'O';
-    case 0xFD: return 'y';               case 0xDD: return 'Y';
-    case 0x2018: case 0x2019: return '\'';
-    case 0x201C: case 0x201D: return '"';
-    case 0x2013: case 0x2014: return '-';
-    case 0x2026: return '.';
-    case 0x2190: return '<';             case 0x2192: return '>';
-    case 0x2191: return '^';             case 0x2193: return 'v';
-    case 0xA9: return 'c';
-    case 0x2022: case 0xB7: return '*';
-    default: return (c >= 32 && c < 127) ? (u8)c : '?';
-    }
-}
+#define glyph_for html_glyph
 
 /* Text a station sends about itself (its name, what is playing): UTF-8,
  * or Latin-1 where it does not hold together as UTF-8, turned into what
@@ -339,7 +313,7 @@ static void emit(u32 c)
         s_area_fresh = 0;
         if (c == '\r') return;
         n = put_utf8(b, c);
-        if (f->vlen + (u32)n <= f->vcap) {
+        if (f->vlen + (u32)n <= f->vcap || page_field_room(s_pg, f, f->vlen + (u32)n)) {
             int k;
             for (k = 0; k < n; k++) s_pg->pool[f->val + f->vlen + (u32)k] = b[k];
             f->vlen += (u32)n;
@@ -405,9 +379,12 @@ static int pixels(const char *a)
 static void image(void)
 {
     int pw = pixels(s_wattr), ph = pixels(s_hattr), w = out_width();
-    int cw, rows, x, y, tl, i;
+    int cw, rows, x, y, tl, i, pi = -1, sw = 0, sh = 0, ew = 0, eh = 0;
+    const char *why;
     char label[80];
 
+    for (tl = 0; s_alt[tl] == ' '; tl++) { }
+    if (!s_alt[tl]) s_alt[0] = 0;        /* alt=" ": says nothing */
     if ((pw >= 0 && pw < 48) || (ph >= 0 && ph < 32)) {
         if (s_alt[0]) {
             s_dim = 1;
@@ -421,15 +398,22 @@ static void image(void)
 
     if (s_alt[0]) fmt_str(label, sizeof label, "Image of %s", s_alt);
     else          fmt_str(label, sizeof label, "Image");
+    /* Its picture (pic.c): once come, the box is its size; if it would
+     * not come, the box says why. */
+    if (s_pg && s_src[0] && (pi = pic_find(s_src, w, pw, ph)) >= 0 && (why = pic_state(pi, &sw, &sh)) != 0)
+        fmt_str(label, sizeof label, "%s", s_alt[0] ? s_alt : why);   /* what the page says it shows, else why not */
+    else if (pi >= 0 && !sw) pic_expect(pi, pw, ph, &ew, &eh);   /* not come yet: its box the size it will be */
     for (tl = 0; label[tl]; tl++) { }
 
     cw = pw > 0 ? pw / 12 : tl + 6;      /* a cell is about 12 pixels wide */
     if (cw < tl + 4) cw = tl + 4;
     if (cw < 16) cw = 16;
-    if (cw > w) cw = w;
     rows = ph > 0 ? ph / 16 : 3;         /* and 16 high                    */
     if (rows < 3) rows = 3;
     if (rows > 9) rows = 9;
+    if (sw) { cw = (sw + pic_cw - 1) / pic_cw + 2; rows = (sh + pic_ch - 1) / pic_ch + 2; tl = 0; }
+    else if (ew) { cw = (ew + pic_cw - 1) / pic_cw + 2; rows = (eh + pic_ch - 1) / pic_ch + 2; }
+    if (cw > w) cw = w;
     if (tl > cw - 4) tl = cw - 4;
 
     newline(1);
@@ -439,7 +423,9 @@ static void image(void)
             if (y == 0)             ch = x == 0 ? FR_TL : x == cw - 1 ? FR_TR : FR_H;
             else if (y == rows - 1) ch = x == 0 ? FR_BL : x == cw - 1 ? FR_BR : FR_H;
             else                    ch = (x == 0 || x == cw - 1) ? FR_V : ' ';
-            if (y == rows / 2 && x >= (cw - tl) / 2 && x < (cw - tl) / 2 + tl) {
+            if ((sw || ew) && y == 1 && x == 1) {  /* the picture's mark: pic_paint finds it (and draws it once come) */
+                out_char_at(' ', PIC_MARK, 0, (u8)pi);
+            } else if (y == rows / 2 && x >= (cw - tl) / 2 && x < (cw - tl) / 2 + tl) {
                 i = x - (cw - tl) / 2;
                 out_char((u8)label[i], C_DIM, s_linkid);
             } else {
@@ -453,12 +439,7 @@ static void image(void)
     s_space = 0;
 }
 
-static int tag_is(const char *t)
-{
-    int i;
-    for (i = 0; t[i]; i++) if (s_tag[i] != t[i]) return 0;
-    return s_tag[i] == 0;
-}
+static int tag_is(const char *t) { return html_tag_is(&s_h, t); }
 
 /* &amp; inside an address is the one entity that matters there. */
 static void decode_amp(char *s)
@@ -504,7 +485,7 @@ static u16 add_link(void)
 static int stop_asked(void);
 static int lower_eq(const char *a, const char *b, int n);
 static int conn_write(const u8 *d, int n);
-static int conn_read(u8 *b, int n, int w);
+int web_read(u8 *b, int n, int w);
 static void conn_close(void);
 
 /* One line down the serial cable, for whoever is testing: what a page
@@ -750,14 +731,15 @@ static void side_fetch(const Url *u, const char *path, const char *what, void (*
     int n, i, status = 0, state = 0, sp = 0;
     u32 got = 0, last = 0;
     web_check_for(u->host);
-    if (!A->conn_open(u->host, u->port, u->secure, tls_note)) return;
-    note(what, C_DIM);
+    web_forget_kept();                               /* the kernel holds one connection: this one now */
+    if (!A->conn_open(u->host, u->port, u->secure | 2, tls_note)) return;   /* no cookies */
+    note(what, C_BUSY);
     fmt_str(req, sizeof req, "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: " BROWZER_UA "\r\n"
             "Accept: application/json\r\nConnection: close\r\n\r\n", path, u->host, A->os_version());
     for (n = 0; req[n]; n++) { }
     conn_write((const u8 *)req, n);
     while (got < 65536) {
-        n = conn_read(buf, sizeof buf, 15000);
+        n = web_read(buf, sizeof buf, 15000);
         if (n <= 0) break;
         for (i = 0; i < n; i++) {
             u8 b = buf[i];
@@ -1006,7 +988,7 @@ static void sniff_list(void)
 }
 
 /* ---- forms ------------------------------------------------------------- */
-static u32 entity_code(const char *n);
+#define entity_code html_entity
 /* An attribute's value with its entities turned into the characters they
  * stand for, as UTF-8, in place: that is what a form sends back, so it
  * has to be exact.  (It only ever gets shorter.) */
@@ -1048,6 +1030,50 @@ static int number(const char *t)
     return v;
 }
 
+/* More room for a box's value: if it is the last thing in the pool it
+ * grows where it is; else it moves to the end first, everything after it
+ * closing up (the bytes turned round in three passes, so no copy is
+ * needed), and whatever points past it moved down to match.  0 if the
+ * pool, or FIELD_MAX, is full. */
+static __attribute__((noinline)) void flip(char *p, u32 a, u32 b) { while (a + 1 < b) { char t = p[a]; p[a++] = p[--b]; p[b] = t; } }
+static __attribute__((noinline)) void moved(u32 *x, u32 a, u32 m, u32 end)
+{
+    if (*x >= a + m && *x < end) *x -= m;
+    else if (*x >= a && *x < a + m) *x += end - a - m;
+}
+__attribute__((noinline, cold)) void page_cut(Page *pg)
+{
+    static const char t[] = "That box is full: 512 KB a box, 640 KB a page.";
+    u32 i;
+    if (!pg->cut) wire("[web] ", t);     /* once a page, for the wire       */
+    pg->cut = 1;
+    for (i = 0; i < sizeof t; i++) pg->note[i] = t[i];
+    pg->note_col = C_ACCENT;
+}
+int page_field_room(Page *pg, PageField *f, u32 need)
+{
+    u32 a = f->val, m = f->vcap, end = pg->pool_used, cap = need + 4096;
+    int i;
+    if (need <= m || f->kind == FK_SELECT) return need <= m;   /* a list's value is its choice's */
+    if (need > FIELD_MAX || a + m > end) goto full;
+    if (a + m < end) {
+        if (end - m + need > PAGE_POOL) goto full;
+        flip(pg->pool, a, a + m); flip(pg->pool, a + m, end); flip(pg->pool, a, end);
+        for (i = 0; i < pg->nfields; i++) { moved(&pg->fields[i].name, a, m, end); moved(&pg->fields[i].val, a, m, end); }
+        for (i = 0; i < pg->nopts; i++) { moved(&pg->opts[i].val, a, m, end); moved(&pg->opts[i].lab, a, m, end); }
+        f->val = end - m;
+    }
+    if (cap > FIELD_MAX) cap = FIELD_MAX;
+    if (f->val + cap > PAGE_POOL) cap = PAGE_POOL - f->val;
+    if (cap < need) goto full;
+    f->vcap = cap;
+    pg->pool_used = f->val + cap;
+    return 1;
+full:
+    page_cut(pg);
+    return 0;
+}
+
 /* A field of the form being read, its name and value into the pool with
  * room for vcap bytes of value.  -1 if there is no form, or no room. */
 static int add_field(int kind, const char *val, int vlen, int vcap)
@@ -1059,7 +1085,7 @@ static int add_field(int kind, const char *val, int vlen, int vcap)
     if (!p || !p->fields || (s_form < 0 && !s_rerender) || p->nfields >= PAGE_FIELDS) return -1;
     while (s_fname[nlen]) nlen++;
     if (vcap < vlen) vcap = vlen;
-    if (p->pool_used + (u32)nlen + (u32)vcap > PAGE_POOL) return -1;
+    if (p->pool_used + (u32)nlen + (u32)vcap > PAGE_POOL) { page_cut(p); return -1; }
     f = &p->fields[p->nfields];
     f->form = s_form < 0 ? FORM_NONE : (u8)s_form; f->kind = (u8)kind; f->link = 0; f->on = 0;
     f->node = fl_num(s_fl);
@@ -1300,6 +1326,7 @@ static void input_tag(void)
     int n;
     decode_entities(s_val);
     for (n = 0; s_val[n]; n++) { }
+    if ((u32)n >= FIELD_MAX && s_pg) page_cut(s_pg);   /* the value= was longer than a box holds */
     if (eq_ci(s_type, "hidden")) {
         (void)add_field(FK_HIDDEN, s_val, n, n);
     } else if (eq_ci(s_type, "submit") || eq_ci(s_type, "image")) {
@@ -1373,10 +1400,10 @@ static int cell_line_empty(const PageCell *row, int w)
 
 static void table_mark(void)
 {
-    if (!s_pg) { if (!s_tag_close) { flush_word(); s_space = 1; } return; }
+    if (!s_pg) { if (!s_h.close) { flush_word(); s_space = 1; } return; }
     if (tag_is("fl-tab")) {
         flush_word();
-        if (!s_tag_close) {
+        if (!s_h.close) {
             newline(1);
             s_tab_ok = !s_in_cell && s_pg->max_lines - s_pg->lines > TAB_LINES + 20;
             if (s_tab_ok) {
@@ -1394,7 +1421,7 @@ static void table_mark(void)
     if (tag_is("fl-tr")) {
         int r, i, top, H = 0;
         flush_word();
-        if (!s_tag_close) { newline(1); s_ntcell = 0; s_tab_used = 0; return; }
+        if (!s_h.close) { newline(1); s_ntcell = 0; s_tab_used = 0; return; }
         if (!s_tab_ok) { newline(1); return; }
         for (i = 0; i < s_ntcell; i++) if (s_tcell[i].h > H) H = s_tcell[i].h;
         if (!H) return;
@@ -1423,7 +1450,7 @@ static void table_mark(void)
         return;
     }
     /* fl-td */
-    if (!s_tag_close) {
+    if (!s_h.close) {
         int w = fl_num(s_fltw), x = fl_num(s_fltx);
         flush_word();
         if (!s_tab_ok || s_in_cell || s_ntcell >= TAB_CELLS) { s_space = 1; return; }
@@ -1471,7 +1498,7 @@ static void tag_ended(void)
      * indented or aligned, a list item without its bullet, and something
      * a script has made clickable. */
     if (tag_is("fl-s")) {
-        if (!s_tag_close) {
+        if (!s_h.close) {
             if (s_sdepth < 32) { s_sstack[s_sdepth][0] = s_scol; s_sstack[s_sdepth][1] = s_sat; }
             s_sdepth++;
             s_scol = (u8)fl_num(s_flc);
@@ -1483,7 +1510,7 @@ static void tag_ended(void)
         return;
     }
     if (tag_is("fl-b")) {
-        if (!s_tag_close) {
+        if (!s_h.close) {
             newline(1);
             if (s_bdepth < 32) {
                 s_bstack[s_bdepth].line = s_pg ? s_pg->lines - 1 : 0;
@@ -1503,11 +1530,11 @@ static void tag_ended(void)
         }
         return;
     }
-    if (tag_is("fl-li")) { if (!s_tag_close) newline(1); return; }
+    if (tag_is("fl-li")) { if (!s_h.close) newline(1); return; }
     if (tag_is("fl-tab") || tag_is("fl-tr") || tag_is("fl-td")) { table_mark(); return; }
     if (tag_is("fl-c")) {
         flush_word();
-        if (!s_tag_close && s_pg) {
+        if (!s_h.close && s_pg) {
             char where[24];
             fmt_str(where, sizeof where, "flopos:node:%s", s_fln);
             for (i = 0; where[i] && i < PAGE_HREF_MAX - 1; i++) s_href[i] = where[i];
@@ -1519,15 +1546,10 @@ static void tag_ended(void)
         return;
     }
     if (tag_is("script") || tag_is("style") || tag_is("svg") || tag_is("template")) {
-        if (!s_tag_close) {
-            for (i = 0; s_tag[i]; i++) s_skip_until[i] = s_tag[i];
-            s_skip_until[i] = 0;
-            s_hstate = H_SKIP;
-            return;
-        }
+        if (!s_h.close) { html_skip(&s_h); return; }
     }
     if (tag_is("select")) {
-        if (!s_tag_close) {
+        if (!s_h.close) {
             int fi;
             if (s_select != -1) select_end();
             fi = add_field(FK_SELECT, "", 0, 0);
@@ -1537,12 +1559,12 @@ static void tag_ended(void)
         return;
     }
     if (s_select != -1) {                /* inside a list: only its choices */
-        if (tag_is("option")) { option_end(); if (!s_tag_close) option_begin(); }
+        if (tag_is("option")) { option_end(); if (!s_h.close) option_begin(); }
         return;
     }
     if (tag_is("form")) {
         newline(2);
-        if (s_tag_close) { s_form = -1; return; }
+        if (s_h.close) { s_form = -1; return; }
         s_form = -1;
         if (s_pg && s_pg->forms && s_pg->nforms < PAGE_FORMS) {
             PageForm *f = &s_pg->forms[s_pg->nforms];
@@ -1550,15 +1572,15 @@ static void tag_ended(void)
             decode_entities(s_action);
             for (k = 0; s_action[k] && k < PAGE_HREF_MAX - 1; k++) f->action[k] = s_action[k];
             f->action[k] = 0;
-            f->post = eq_ci(s_method, "post");
+            f->post = (u8)(eq_ci(s_method, "post") ? 1 + lower_eq(s_enctype, "multipart/form-data", 19) : 0);   /* 2: multipart */
             f->node = fl_num(s_fl);
             s_form = s_pg->nforms++;
         }
         return;
     }
-    if (tag_is("input")) { if (!s_tag_close) input_tag(); return; }
+    if (tag_is("input")) { if (!s_h.close) input_tag(); return; }
     if (tag_is("textarea")) {
-        if (!s_tag_close) {
+        if (!s_h.close) {
             int fi = add_field(FK_AREA, "", 0, 4096);
             s_area_w = s_size[0] ? number(s_size) : 48;
             if (fi >= 0) { newline(1); s_area = fi; s_area_fresh = 1; }
@@ -1572,7 +1594,7 @@ static void tag_ended(void)
     }
     if (tag_is("button")) {
         /* Its own words are its label: they become the link, in brackets. */
-        if (!s_tag_close) {
+        if (!s_h.close) {
             int n, fi;
             if (eq_ci(s_type, "flopos") && s_pg) {   /* a button a script answers */
                 char where[24];
@@ -1605,25 +1627,25 @@ static void tag_ended(void)
         }
         return;
     }
-    if (tag_is("kbd")) { s_kbd = !s_tag_close; return; }   /* a key to press: pink */
+    if (tag_is("kbd")) { s_kbd = !s_h.close; return; }   /* a key to press: pink */
     if (tag_is("title")) {
-        if (s_pg) { s_in_title = !s_tag_close; return; }
+        if (s_pg) { s_in_title = !s_h.close; return; }
         newline(2);
-        s_bold = !s_tag_close;
-        if (s_tag_close) newline(1);
+        s_bold = !s_h.close;
+        if (s_h.close) newline(1);
         return;
     }
-    if (s_tag[0] == 'h' && s_tag[1] >= '1' && s_tag[1] <= '6' && !s_tag[2]) {
+    if (s_h.tag[0] == 'h' && s_h.tag[1] >= '1' && s_h.tag[1] <= '6' && !s_h.tag[2]) {
         newline(2);
-        s_bold = !s_tag_close;
-        if (s_tag_close) newline(1);
+        s_bold = !s_h.close;
+        if (s_h.close) newline(1);
         return;
     }
     /* <meta http-equiv="refresh" content="5; url=...">: chat pages without
      * JavaScript reload themselves this way to show what is new.  Kept for
      * browzer to act on (browzer.c). */
     if (tag_is("meta")) {
-        if (s_pg && eq_ci(s_equiv, "refresh") && !s_tag_close) {
+        if (s_pg && eq_ci(s_equiv, "refresh") && !s_h.close) {
             const char *c = s_content;
             int secs = 0, k = 0, digits = 0;
             decode_entities(s_content);          /* url=&quot;...&quot; is common */
@@ -1646,7 +1668,7 @@ static void tag_ended(void)
         return;
     }
     /* A frame: not drawn inside the page, but a link to open it by. */
-    if ((tag_is("iframe") || tag_is("frame")) && !s_tag_close && s_src[0] && s_pg) {
+    if ((tag_is("iframe") || tag_is("frame")) && !s_h.close && s_src[0] && s_pg) {
         int i, last = 0;
         const char *lab = "[a frame: ";
         for (i = 0; s_src[i] && i < PAGE_HREF_MAX - 1; i++) { s_href[i] = s_src[i]; if (s_src[i] == '/' && s_src[i + 1]) last = i + 1; }
@@ -1668,7 +1690,7 @@ static void tag_ended(void)
     if (tag_is("a")) {
         /* No break at a link's edges: each letter knows its own link, so
          * "(" and the link it opens stay one word and wrap together. */
-        if (s_tag_close) { s_link = 0; s_linkid = 0; }
+        if (s_h.close) { s_link = 0; s_linkid = 0; }
         else if (s_href[0]) { s_link = 1; s_linkid = add_link(); }
         return;
     }
@@ -1676,249 +1698,96 @@ static void tag_ended(void)
     if (tag_is("hr")) { rule(); return; }
     if (tag_is("br")) { newline(1); s_newlines = 0; return; }
     if (tag_is("li")) {
-        if (!s_tag_close) { newline(1); emit_text("* ", C_DIM); }
+        if (!s_h.close) { newline(1); emit_text("* ", C_DIM); }
         return;
     }
     for (i = 0; block[i]; i++)
         if (tag_is(block[i])) { newline(2); return; }
 }
 
-/* An entity's character: "amp", "#233", "#xE9".  0 if it is not one. */
-static u32 entity_code(const char *n)
-{
-    static const struct { const char *n; u32 c; } e[] = {
-        { "amp", '&' }, { "lt", '<' }, { "gt", '>' }, { "quot", '"' },
-        { "apos", '\'' }, { "nbsp", 0xA0 }, { "aring", 0xE5 },
-        { "auml", 0xE4 }, { "ouml", 0xF6 }, { "Aring", 0xC5 },
-        { "Auml", 0xC4 }, { "Ouml", 0xD6 }, { "eacute", 0xE9 },
-        { "copy", 0xA9 }, { "mdash", 0x2014 }, { "ndash", 0x2013 },
-        { "hellip", 0x2026 }, { "rsquo", 0x2019 }, { "lsquo", 0x2018 },
-        { "ldquo", 0x201C }, { "rdquo", 0x201D }, { "bull", 0x2022 },
-        { "middot", 0xB7 }, { "uuml", 0xFC }, { "Uuml", 0xDC },
-        { "szlig", 0xDF }, { "egrave", 0xE8 }, { "agrave", 0xE0 },
-        { "ccedil", 0xE7 }, { "ntilde", 0xF1 }, { "Eacute", 0xC9 },
-        { "euro", 0x20AC }, { "pound", 0xA3 }, { "deg", 0xB0 },
-        { "sect", 0xA7 }, { "larr", 0x2190 }, { "rarr", 0x2192 },
-        { "uarr", 0x2191 }, { "darr", 0x2193 }, { "laquo", 0xAB },
-        { "raquo", 0xBB }, { "times", 0xD7 }, { "reg", 0xAE }, { 0, 0 } };
-    int i, j;
-
-    if (n[0] == '#') {
-        u32 v = 0;
-        int hex = (n[1] == 'x' || n[1] == 'X'), any = 0;
-        for (i = hex ? 2 : 1; n[i]; i++) {
-            char c = n[i];
-            int d = (c >= '0' && c <= '9') ? c - '0' :
-                    (hex && c >= 'a' && c <= 'f') ? c - 'a' + 10 :
-                    (hex && c >= 'A' && c <= 'F') ? c - 'A' + 10 : -1;
-            if (d < 0) return 0;
-            v = v * (hex ? 16 : 10) + (u32)d;
-            if (v >= 0x110000) return 0;        /* too big to be a letter: no wrapping round to one */
-            any = 1;
-        }
-        return any && v < 0x110000 ? v : 0;
-    }
-    for (i = 0; e[i].n; i++) {
-        for (j = 0; e[i].n[j] && e[i].n[j] == n[j]; j++) { }
-        if (!e[i].n[j] && !n[j]) return e[i].c;
-    }
-    return 0;
-}
-
-static void entity_ended(void)
-{
-    u32 c;
-    int i;
-    s_ent[s_ent_len] = 0;
-    c = entity_code(s_ent);
-    if (c) { emit(c); return; }
-    emit('&');                           /* not one we know: as written    */
-    for (i = 0; s_ent[i]; i++) emit((u8)s_ent[i]);
-}
-
 /* An attribute's name is complete: the ones that matter with no value. */
 static void attr_named(void)
 {
-    if (s_aname_len >= (int)sizeof s_aname) return;
-    s_aname[s_aname_len] = 0;
-    if (eq_ci(s_aname, "checked") || eq_ci(s_aname, "selected")) s_checked = 1;
+    if (s_h.aname_len >= (int)sizeof s_h.aname) return;
+    s_h.aname[s_h.aname_len] = 0;
+    if (eq_ci(s_h.aname, "checked") || eq_ci(s_h.aname, "selected")) s_checked = 1;
 }
 
 static void attr_begin_value(void)
 {
     /* A name too long to be one of ours is marked by a length of the
      * whole array: its end is the last place, not one past it. */
-    s_aname[s_aname_len < (int)sizeof s_aname ? s_aname_len : (int)sizeof s_aname - 1] = 0;
-    s_aval = 0;
-    if (s_aname_len == 4 && s_aname[0] == 'h' && s_aname[1] == 'r' &&
-        s_aname[2] == 'e' && s_aname[3] == 'f') {
-        s_aval = s_href; s_aval_max = PAGE_HREF_MAX;
-    } else if (s_aname_len == 3 && s_aname[0] == 'a' && s_aname[1] == 'l' &&
-               s_aname[2] == 't') {
-        s_aval = s_alt; s_aval_max = (int)sizeof s_alt;
-    } else if (s_aname_len == 5 && s_aname[0] == 'w' && s_aname[1] == 'i' &&
-               s_aname[2] == 'd' && s_aname[3] == 't' && s_aname[4] == 'h') {
-        s_aval = s_wattr; s_aval_max = (int)sizeof s_wattr;
-    } else if (s_aname_len == 6 && s_aname[0] == 'h' && s_aname[1] == 'e' &&
-               s_aname[2] == 'i' && s_aname[3] == 'g' && s_aname[4] == 'h' && s_aname[5] == 't') {
-        s_aval = s_hattr; s_aval_max = (int)sizeof s_hattr;
+    s_h.aname[s_h.aname_len < (int)sizeof s_h.aname ? s_h.aname_len : (int)sizeof s_h.aname - 1] = 0;
+    s_h.aval = 0;
+    if (s_h.aname_len == 4 && s_h.aname[0] == 'h' && s_h.aname[1] == 'r' &&
+        s_h.aname[2] == 'e' && s_h.aname[3] == 'f') {
+        s_h.aval = s_href; s_h.aval_max = PAGE_HREF_MAX;
+    } else if (s_h.aname_len == 3 && s_h.aname[0] == 'a' && s_h.aname[1] == 'l' &&
+               s_h.aname[2] == 't') {
+        s_h.aval = s_alt; s_h.aval_max = (int)sizeof s_alt;
+    } else if (s_h.aname_len == 5 && s_h.aname[0] == 'w' && s_h.aname[1] == 'i' &&
+               s_h.aname[2] == 'd' && s_h.aname[3] == 't' && s_h.aname[4] == 'h') {
+        s_h.aval = s_wattr; s_h.aval_max = (int)sizeof s_wattr;
+    } else if (s_h.aname_len == 6 && s_h.aname[0] == 'h' && s_h.aname[1] == 'e' &&
+               s_h.aname[2] == 'i' && s_h.aname[3] == 'g' && s_h.aname[4] == 'h' && s_h.aname[5] == 't') {
+        s_h.aval = s_hattr; s_h.aval_max = (int)sizeof s_hattr;
+    }
+    else if (s_h.aname_len == 5 && eq_ci(s_h.aname, "value")) {
+        u32 room = s_pg && s_pg->pool ? PAGE_POOL - s_pg->pool_used : 0;
+        s_val = s_val_small; s_h.aval_max = (int)sizeof s_val_small;
+        if (room > VAL_GAP + sizeof s_val_small) {   /* long: straight into the pool */
+            s_val = s_pg->pool + s_pg->pool_used + VAL_GAP;
+            s_h.aval_max = (int)(room - VAL_GAP < FIELD_MAX + 1 ? room - VAL_GAP : FIELD_MAX + 1);
+        }
+        s_h.aval = s_val;
+        s_has_val = 1;
     }
     else {
         static const struct { const char *n; char *buf; int max; } more[] = {
             { "action", s_action, PAGE_HREF_MAX }, { "method", s_method, 8 },
             { "type", s_type, 12 }, { "name", s_fname, 64 },
             { "http-equiv", s_equiv, 16 }, { "content", s_content, (int)sizeof s_content }, { "src", s_src, PAGE_HREF_MAX },
-            { "value", s_val, VAL_MAX }, { "size", s_size, 6 }, { "cols", s_size, 6 },
+            { "enctype", s_enctype, (int)sizeof s_enctype }, { "size", s_size, 6 }, { "cols", s_size, 6 },
             { "fl", s_fl, 8 }, { "c", s_flc, 6 }, { "a", s_fla, 6 }, { "al", s_flal, 4 },
             { "in", s_flin, 4 }, { "n", s_fln, 8 }, { "tx", s_fltx, 6 }, { "tw", s_fltw, 6 },
         };
         int k, j;
         for (k = 0; k < (int)(sizeof more / sizeof more[0]); k++) {
-            for (j = 0; more[k].n[j] && j < s_aname_len && more[k].n[j] == s_aname[j]; j++) { }
-            if (!more[k].n[j] && j == s_aname_len) {
-                s_aval = more[k].buf; s_aval_max = more[k].max;
-                if (more[k].buf == s_val) s_has_val = 1;
+            for (j = 0; more[k].n[j] && j < s_h.aname_len && more[k].n[j] == s_h.aname[j]; j++) { }
+            if (!more[k].n[j] && j == s_h.aname_len) {
+                s_h.aval = more[k].buf; s_h.aval_max = more[k].max;
                 break;
             }
         }
     }
-    s_aval_len = 0;
-    if (s_aval) s_aval[0] = 0;
+    s_h.aval_len = 0;
+    if (s_h.aval) s_h.aval[0] = 0;
 }
 
-static void attr_byte(u8 b)
+static void tag_start(Html *h)
 {
-    if (s_aval && s_aval_len < s_aval_max - 1) {
-        s_aval[s_aval_len++] = (char)b;
-        s_aval[s_aval_len] = 0;
-    }
-}
-
-static void tag_start(void)
-{
-    s_tag_len = 0; s_tag_close = 0; s_tag_done = 0;
-    s_astate = A_NONE;
+    (void)h;
     s_href[0] = 0;
     s_alt[0] = 0;
     s_wattr[0] = s_hattr[0] = 0;
-    s_action[0] = s_method[0] = s_type[0] = s_fname[0] = s_size[0] = 0;
+    s_action[0] = s_method[0] = s_type[0] = s_fname[0] = s_size[0] = s_enctype[0] = 0;
+    s_val = s_val_small;
     s_val[0] = 0;
     s_has_val = 0;
     s_checked = 0;
     s_equiv[0] = s_content[0] = s_src[0] = 0;
     s_fl[0] = s_flc[0] = s_fla[0] = s_flal[0] = s_flin[0] = s_fln[0] = s_fltx[0] = s_fltw[0] = 0;
-    s_hstate = H_TAG;
 }
 
+static void on_attr(Html *h, int valued) { (void)h; attr_named(); if (valued) attr_begin_value(); }
+static void on_tag(Html *h) { (void)h; tag_ended(); }
+static void on_text(Html *h, u32 c) { (void)h; emit(c); }
+
 /* One byte of the page, as it arrives. */
-static void html_byte(u8 b)
+static void page_byte(u8 b)
 {
-    int ws = (b == ' ' || b == '\t' || b == '\n' || b == '\r');
-
-    switch (s_hstate) {
-    case H_TAG:
-        /* Inside a quoted attribute a '>' is just a character. */
-        if (s_astate == A_QVAL) {
-            if ((char)b == s_quote) s_astate = A_NONE;
-            else attr_byte(b);
-            return;
-        }
-        if (b == '>') {
-            s_tag[s_tag_len] = 0;
-            s_hstate = H_TEXT;
-            if (s_tag_done && s_astate == A_NAME) attr_named();
-            tag_ended();
-            return;
-        }
-        if (!s_tag_done) {
-            if (b == '/' && s_tag_len == 0 && !s_tag_close) s_tag_close = 1;
-            else if (ws || b == '/') s_tag_done = s_tag_len > 0;
-            else if (s_tag_len < (int)sizeof s_tag - 1)
-                s_tag[s_tag_len++] = (char)((b >= 'A' && b <= 'Z') ? b + 32 : b);
-            return;
-        }
-        switch (s_astate) {
-        case A_NONE:
-            if (!ws && b != '/') {
-                s_aname_len = 0;
-                s_aname[s_aname_len++] = (char)((b >= 'A' && b <= 'Z') ? b + 32 : b);
-                s_astate = A_NAME;
-            }
-            return;
-        case A_NAME:
-            if (b == '=') { attr_named(); attr_begin_value(); s_astate = A_EQ; }
-            else if (ws || b == '/') { attr_named(); s_astate = A_NONE; }
-            else if (s_aname_len < (int)sizeof s_aname - 1)
-                s_aname[s_aname_len++] = (char)((b >= 'A' && b <= 'Z') ? b + 32 : b);
-            else s_aname_len = (int)sizeof s_aname;        /* too long to be one of ours */
-            return;
-        case A_EQ:
-            if (ws) return;
-            if (b == '"' || b == '\'') { s_quote = (char)b; s_astate = A_QVAL; return; }
-            s_astate = A_VAL;
-            attr_byte(b);
-            return;
-        case A_VAL:
-            if (ws) s_astate = A_NONE;
-            else attr_byte(b);
-            return;
-        }
-        return;
-
-    case H_SKIP:
-        /* Inside <script> and the like: nothing shown until its own end
-         * tag.  Watching for "</" and the name is enough. */
-        if (b == '<') { s_ent_len = -1; return; }
-        if (s_ent_len == -1) { s_ent_len = (b == '/') ? -2 : 0; return; }
-        if (s_ent_len <= -2) {
-            int k = -s_ent_len - 2;
-            char lc = (char)((b >= 'A' && b <= 'Z') ? b + 32 : b);
-            if (s_ent_len == -100) {
-                if (b == '>') { s_hstate = H_TEXT; s_ent_len = 0; }
-            } else if (s_skip_until[k] && lc == s_skip_until[k]) {
-                s_ent_len--;
-                if (!s_skip_until[k + 1]) s_ent_len = -100;
-            } else {
-                s_ent_len = 0;
-            }
-        }
-        return;
-
-    case H_ENT:
-        if (b == ';') { s_hstate = H_TEXT; entity_ended(); return; }
-        if (s_ent_len < (int)sizeof s_ent - 1 &&
-            ((b >= 'a' && b <= 'z') || (b >= 'A' && b <= 'Z') ||
-             (b >= '0' && b <= '9') || b == '#')) {
-            s_ent[s_ent_len++] = (char)b;
-            return;
-        }
-        s_hstate = H_TEXT;
-        s_ent[s_ent_len] = 0;
-        emit('&');
-        { int i; for (i = 0; s_ent[i]; i++) emit((u8)s_ent[i]); }
-        break;                           /* and on, to treat b as text     */
-
-    default:
-        break;
-    }
-
-    if (b == '<') { tag_start(); return; }
-    if (b == '&') { s_ent_len = 0; s_hstate = H_ENT; return; }
-
-    /* UTF-8, or Latin-1 if it does not hold together as UTF-8. */
-    if (s_cp_left) {
-        if ((b & 0xC0) == 0x80) {
-            s_cp = (s_cp << 6) | (b & 0x3F);
-            if (--s_cp_left == 0) emit(s_cp);
-            return;
-        }
-        s_cp_left = 0;
-        emit(0xFFFD);
-    }
-    if (b >= 0xC2 && b <= 0xDF) { s_cp = b & 0x1F; s_cp_left = 1; return; }
-    if (b >= 0xE0 && b <= 0xEF) { s_cp = b & 0x0F; s_cp_left = 2; return; }
-    if (b >= 0xF0 && b <= 0xF4) { s_cp = b & 0x07; s_cp_left = 3; return; }
-    emit(b);
+    if (!s_h.text) { s_h.tag_begin = tag_start; s_h.attr = on_attr; s_h.tag_end = on_tag; s_h.text = on_text; }
+    html_byte(&s_h, b);
 }
 
 static void filter_reset(int html)
@@ -1928,7 +1797,7 @@ static void filter_reset(int html)
     s_ntcell = s_tab_used = 0;
     s_scol = s_sat = 0;
     s_html = html;
-    s_hstate = H_TEXT;
+    html_reset(&s_h);
     s_word_len = s_col = s_space = 0;
     s_newlines = 1;
     s_bold = s_link = s_dim = s_in_title = s_kbd = 0;
@@ -1941,7 +1810,7 @@ static void body_byte(u8 b)
 {
     if (s_pg) sniff(b);
     if (s_capture) dom_byte(b);
-    if (s_html) { html_byte(b); return; }
+    if (s_html) { page_byte(b); return; }
     if (b == '\n') { flush_word(); out_newline(); s_col = 0; s_newlines = 1; return; }
     if (b == '\r') return;
     if (b == ' ') { flush_word(); s_space = 1; return; }
@@ -1963,7 +1832,7 @@ static void body_byte(u8 b)
 /* ---- for the tree (dom.c) and the scripts (script.c) ----------------------- */
 void (*web_page_loaded)(Page *pg, const Url *u);
 
-void web_html_byte(u8 b) { html_byte(b); }
+void web_html_byte(u8 b) { page_byte(b); }
 void web_html_flush(void) { flush_word(); }
 u32  web_entity(const char *name) { return entity_code(name); }
 
@@ -1994,8 +1863,8 @@ void web_rerender(Page *pg)
     Page *was = s_pg;
     keep = *pg;
     s_pg = pg;
-    page_clear(pg);
     s_rerender = 1;
+    page_clear(pg);
     filter_reset(1);
     dom_render(pg);
     flush_word();
@@ -2025,9 +1894,40 @@ void http_page_html(const char *html, Page *pg)
     s_pg = pg;
     page_clear(pg);
     filter_reset(1);
-    while (*html) html_byte((u8)*html++);
+    while (*html) page_byte((u8)*html++);
     flush_word();
     s_pg = keep;
+}
+
+/* A page's bytes on their way in, from the wire (fetch_once_) or from a
+ * tab's store (web_replay): never both at once, so one place for both. */
+static u8 s_io[4096];
+
+/* A page drawn again from its bytes as they first came (a tab coming back
+ * to the front): no network, no scripts -- unless run says whose page it
+ * is (j on a page a form sent for: not asked for again). */
+void web_replay(Page *pg, int id, u32 len, int html, const Url *run)
+{
+    u8 *b = s_io;
+    Page *keep = s_pg;
+    u32 at = 0, n, i;
+    s_pg = pg;
+    page_clear(pg);
+    s_nsniffed = 0; s_sn_on = 0; s_bare = 0; s_azura = 0; s_rb[0] = 0;
+    s_nm_on = 0; s_nm[0] = 0; s_nm_age = 0xFFFFFFFFu;
+    filter_reset(html);
+    s_capture = html;                    /* its tree too, for its styles */
+    if (s_capture) dom_begin();
+    while (at < len && (n = A->tabs_read(id, at, b, sizeof s_io)) != 0) {
+        for (i = 0; i < n; i++) body_byte(b[i]);
+        at += n;
+    }
+    flush_word();
+    if (s_capture) { s_capture = 0; dom_end(); }
+    sniff_list();
+    s_pg = keep;
+    if (html && run) web_page_loaded(pg, run);
+    else if (html) script_restyle(pg);
 }
 
 /* ---- the request and the answer ------------------------------------------- */
@@ -2043,7 +1943,40 @@ static int lower_eq(const char *a, const char *b, int n)
     return 1;
 }
 
-static int stop_asked(void) { return ui_key() == UK_ESC; }
+/* Esc while loading: this fetch stops, and the page may not start
+ * another by itself (browzer asks web_stopped) until the next page.
+ * Esc is seen three ways.  The system sees one that waits to be read,
+ * whatever it is doing for us -- the network coming up, a name looked
+ * up, a handshake's sums, a wait for the server -- gives that up, closes
+ * the connection and says "Stopped." (esc_caught); the Esc stays for the
+ * main loop.  Between a page's parts, where nothing is asked of the
+ * network, web_stopped asks the system whether one waits (a read of no
+ * bytes: it takes nothing).  And where keys are read here, between
+ * reads of a page as it comes, stop_asked finds it. */
+static int s_stopped_by_esc;
+int web_live;                            /* a page is coming: its connection is web_live_conn */
+int web_stop_said(void)                  /* the last thing asked of the network: Esc stopped it */
+{
+    const char *y = A->conn_why();
+    return y[0] == 'S' && y[1] == 't' && y[2] == 'o' && y[3] == 'p';
+}
+static int esc_caught(void)
+{
+    if (web_stop_said()) s_stopped_by_esc = 1;
+    return s_stopped_by_esc;
+}
+int web_stopped(void)
+{
+    static u8 none;
+    if (web_live && !s_stopped_by_esc) (void)A->conn_read(&none, 0, 0);
+    return esc_caught();
+}
+static int stop_asked(void)
+{
+    if (ui_key() != UK_ESC) return 0;
+    s_stopped_by_esc = 1;
+    return 1;
+}
 
 /* The page comes over plain TCP or over TLS; everything here reads and
  * writes the same way either way. */
@@ -2079,25 +2012,225 @@ int head_byte(Head *h, char *buf, int cap, u8 b)
 }
 
 static int conn_write(const u8 *d, int n) { return A->conn_write(d, n); }
-static int conn_read(u8 *b, int n, int w) { return A->conn_read(b, n, w); }
+
+/* A wait for the server never shuts Esc out: the system gives the wait
+ * up when one is pressed, and a quarter of a second at a time the keys
+ * are looked at here too. */
+int (*web_meanwhile)(void);              /* browzer.c, while a picture comes: the keys looked at; 1 if Esc was one */
+int web_read(u8 *b, int n, int w)
+{
+    u32 until = A->ms() + (u32)w;
+    for (;;) {
+        int r;
+        if (web_meanwhile && web_meanwhile()) { s_stopped_by_esc = 1; return -1; }
+        r = A->conn_read(b, n, w > 250 ? 250 : w);
+        if (r != -1) return r;
+        if (esc_caught() || (s32)(A->ms() - until) >= 0 || (!web_meanwhile && stop_asked())) return -1;   /* stop_asked drops any other key */
+    }
+}
 static void conn_close(void) { A->conn_close(); }
 
 /* Returns 0 for a page, 1 with moved filled in for a redirect, -1 for a
  * failure that has already been explained. */
 /* post: a form's contents to send, or 0 for an ordinary request. */
-static int fetch_once(const Url *u, char *moved, int moved_max, const u8 *post, int postlen)
+ConnInfo web_live_conn;
+
+/* How each certificate lately seen was found to still stand
+ * (conn_standing), kept by the certificate, so the box (c) can say it for
+ * whichever connection it shows: a page's, one still loading, a
+ * stream's.  The last four, in 21 bytes: browzer's memory is full to
+ * within three kilobytes, and a table of words would have cost it a
+ * page. */
+static u32 s_stand_key[4];
+static u8  s_stand_how[4], s_nstands;
+
+static u32 stand_key(const ConnInfo *c)
 {
-    static u8 buf[4096];
+    const char *part[5] = { c->who, c->site, c->from, c->until, c->key };
+    u32 h = 2166136261u;
+    int i;
+    for (i = 0; i < 5; i++) {
+        const char *s = part[i];
+        for (; *s; s++) h = (h ^ (u8)*s) * 16777619u;
+        h = (h ^ 0xFFu) * 16777619u;
+    }
+    return h | 1;
+}
+
+/* Straight after conn_info, while it is still the open connection. */
+static void stand_note(const ConnInfo *c)
+{
+    u32 k = stand_key(c);
+    char words[4];
+    int i;
+    if (!c->checked) return;
+    for (i = 0; i < 4 && s_stand_key[i] != k; i++) ;
+    if (i == 4) i = s_nstands++ & 3;
+    s_stand_key[i] = k;
+    s_stand_how[i] = (u8)A->conn_standing(words, (int)sizeof words);
+}
+
+/* The words for this certificate (the system's own, conn_standing), or ""
+ * if it is not among them. */
+const char *web_stand(const ConnInfo *c)
+{
+    static const char *const how[] = { "not checked", "a stapled answer", "the authority's list", "the authority, asked",
+                                       "remembered", "its authority gives nobody to ask" };
+    u32 k = stand_key(c);
+    int i;
+    for (i = 0; i < 4; i++) if (s_stand_key[i] == k && s_stand_how[i] < 6) return how[s_stand_how[i]];
+    return "";
+}
+int web_raw_id = -1, web_raw_ok, web_raw_html;
+u32 web_raw_len;
+
+/* ---- one connection kept ----------------------------------------------
+ * A page, its style sheets, its scripts and its pictures mostly come from
+ * one site, and every new connection to it is a TCP handshake and, for a
+ * secure one, a TLS handshake: seconds of a Pentium's work.  So all of
+ * them are asked for in HTTP/1.1, each answer is read to its exact end
+ * (its length, or its chunks), and the connection stays open for the next
+ * request to the same server: the same name, port and kind (secure or
+ * not), so it is the same peer that proved itself when it was opened.
+ * Never one opened without its proof ("go there anyway") once that load
+ * is over, and never one that carried no cookies for a request that
+ * carries them, or the other way round: a server cannot tie the two
+ * together by the connection.  A site keeps an idle connection only so
+ * long, so one kept longer than 15 seconds is hung up, and one that turns
+ * out to be closed when asked is dialled again once.  The kernel holds one
+ * open connection at a time: anything else that opens one forgets this one
+ * first (web_forget_kept).  It can set one more aside (conn.c): going to
+ * another server, the kept one is set aside rather than hung up, and the
+ * server asked for is taken back if it was set aside before -- a page's
+ * server and its pictures', turn and turn about, with no new call. */
+#pragma GCC push_options
+#pragma GCC optimize("Os")       /* small over fast: the network is the wait, not this */
+#define KEEP_MS 15000
+/* The connection last opened here: kept (open) or in use (not). */
+static struct { int open; char host[64]; u16 port; u8 secure, bare, loose; u32 at; } s_keep;
+static int s_no_reuse;
+static u32 s_conns, s_reqs;              /* since the last count went down the wire */
+
+void web_forget_kept(void) { s_keep.open = 0; }
+
+static int loose_for(const char *host) { return web_unchecked[0] && eq_ci(host, web_unchecked); }
+
+int web_conn(const Url *u, int bare, int fresh, void (*say)(const char *t))
+{
+    int i, same = s_keep.open && !fresh && s_keep.port == u->port && s_keep.secure == u->secure &&
+                  s_keep.bare == bare && (!s_keep.loose || loose_for(u->host)) && A->ms() - s_keep.at <= KEEP_MS;
+    for (i = 0; same && (u->host[i] || s_keep.host[i]); i++) same = u->host[i] == s_keep.host[i];
+    int idle = s_keep.open;
+    s_keep.open = 0;                                 /* in use; kept again only if the answer ends cleanly */
+    s_reqs++;
+    if (same) { A->wire("[web] same connection\n"); return 2; }
+    web_check_for(u->host);
+    same = A->conn_open(u->host, u->port, u->secure | (bare ? 2 : 0) | (idle ? 4 : 0) | (fresh ? 0 : 8), say);
+    if (!same) return 0;
+    if (same == 1) s_conns++;
+    for (i = 0; u->host[i] && i < 63; i++) s_keep.host[i] = u->host[i];
+    s_keep.host[i] = 0;
+    s_keep.port = u->port; s_keep.secure = (u8)u->secure; s_keep.bare = (u8)bare; s_keep.loose = (u8)loose_for(u->host);
+    return same;
+}
+
+void web_conn_done(int keep)
+{
+    s_keep.open = keep;
+    s_keep.at = A->ms();
+    if (!keep) A->conn_close();
+}
+
+static void tally(void)
+{
+    char t[64];
+    if (!s_reqs) return;
+    fmt_str(t, sizeof t, "[web] %u connection%s for %u request%s\n", s_conns, s_conns == 1 ? "" : "s", s_reqs, s_reqs == 1 ? "" : "s");
+    A->wire(t);
+    s_conns = s_reqs = 0;
+}
+
+void web_rest(void)
+{
+    tally();
+    if (s_keep.open && A->ms() - s_keep.at > 8 * KEEP_MS) web_conn_done(0);   /* past the kernel's two minutes */
+}
+
+void web_hang_up(void)
+{
+    tally();
+    if (s_keep.open) web_conn_done(0);
+}
+#pragma GCC pop_options
+
+/* Chunked answers (HTTP/1.1): a size in hex on a line, that many bytes,
+ * a line end, again, until a size of 0 and the trailer's blank line.  The
+ * payload is moved down in place; how much of it there was. */
+int dechunk(Chunk *c, u8 *p, int n)
+{
+    int i, o = 0;
+    for (i = 0; i < n && !c->done; i++) {
+        u8 b = p[i];
+        switch (c->st) {
+        case 0:                                      /* the size */
+            if (b >= '0' && b <= '9') c->left = c->left * 16 + (u32)(b - '0');
+            else if ((b | 32) >= 'a' && (b | 32) <= 'f') c->left = c->left * 16 + (u32)((b | 32) - 'a' + 10);
+            else if (b == '\n') c->st = c->left ? 2 : 4, c->line = 0;
+            else c->st = 1;                          /* ; and extensions, or the CR */
+            break;
+        case 1: if (b == '\n') c->st = c->left ? 2 : 4, c->line = 0; break;
+        case 2: {                                    /* the data, as much as is here at once */
+            u32 k = (u32)(n - i) < c->left ? (u32)(n - i) : c->left;
+            memmove(p + o, p + i, k);
+            o += (int)k; i += (int)k - 1; c->left -= k;
+            if (!c->left) c->st = 3;
+            break;
+        }
+        case 3: if (b == '\n') c->st = 0, c->left = 0; break;   /* the line end after the data */
+        case 4:                                      /* trailer lines, to a blank one */
+            if (b == '\n') { if (!c->line) { c->done = 1; c->over = n - i - 1; } c->line = 0; }
+            else if (b != '\r') c->line++;
+            break;
+        }
+    }
+    return o;
+}
+
+u32 web_range_from, web_range_to;
+int web_ranges;
+char web_jar[JAR_HEADER];
+
+static int fetch_once_(const Url *u, char *moved, int moved_max, const Post *post);
+static int fetch_once(const Url *u, char *moved, int moved_max, const Post *post)
+{
+    int r = fetch_once_(u, moved, moved_max, post);
+    if (r == -3) {                                   /* the kept connection had gone: once more, afresh */
+        A->wire("[web] the kept connection had closed; dialling again\n");
+        s_no_reuse = 1;
+        r = fetch_once_(u, moved, moved_max, post);
+        s_no_reuse = 0;
+    }
+    web_live = 0;
+    return r;
+}
+static int fetch_once_(const Url *u, char *moved, int moved_max, const Post *post)
+{
+    u8 *buf = s_io;
     static char head[16384];
     Head hd = { 0, 0, 0, 0 };
     char req[URL_PATH_MAX + 400];            /* the address, and room for the rest: on the stack, not in the 8 MB */
     char line[96];
     int head_len = 0, in_body = 0, status = 0, n, i, html = 1, counting = 0, media = 0, stopped = 0, whole = 0, asked = 0;
+    int reused, chunked = 0, has_len = 0, complete = 0, http11 = 0, says_close = 0, redirecting = 0, sound = 0;
+    int part_ok = 0, over = 0;
+    char range[48];
+    Chunk ck = { 0, 0, 0, 0, 0 };
     u32 clen = 0, metaint = 0;
     char station[96];
     u32 body = 0, said = 0;
     char ctype[48];
 
+    s_stopped_by_esc = 0;
     ctype[0] = 0;
     moved[0] = 0;
     station[0] = 0;
@@ -2108,14 +2241,22 @@ static int fetch_once(const Url *u, char *moved, int moved_max, const u8 *post, 
     s_nm_on = 0; s_nm[0] = 0; s_nm_age = 0xFFFFFFFFu;
     if (s_pg) { s_pg->checked = 0; s_pg->untrusted = 0; s_pg->wanted_cert = 0; s_pg->who[0] = 0; }
     if (!s_pg) main_pump(1);
-    web_check_for(u->host);
-    if (!A->conn_open(u->host, u->port, u->secure, tls_note)) {
+    /* A form goes down a new connection always: one that had closed
+     * meanwhile could not be told from one that took the form and broke,
+     * and a form is never sent twice. */
+    reused = web_conn(u, 0, post || s_no_reuse, tls_note);
+    if (!reused) {
         ConnInfo ci;
         A->conn_info(&ci);
         if (s_pg && u->secure) { s_pg->untrusted = ci.untrusted; s_pg->wanted_cert = ci.wanted_cert; }
+        esc_caught();
         note(A->conn_why(), C_ACCENT);
         return -1;
     }
+    reused = reused == 2;
+    A->conn_info(&web_live_conn);
+    stand_note(&web_live_conn);
+    web_live = 1;
     if (u->secure) {
         ConnInfo ci;
         A->conn_info(&ci);
@@ -2130,6 +2271,7 @@ static int fetch_once(const Url *u, char *moved, int moved_max, const u8 *post, 
         } else {
             int k;
             s_pg->secure = 1;
+            s_pg->conn = ci;
             s_pg->pq = ci.pq;
             s_pg->checked = ci.checked;
             for (k = 0; ci.who[k] && k < (int)sizeof s_pg->who - 1; k++) s_pg->who[k] = ci.who[k];
@@ -2139,30 +2281,38 @@ static int fetch_once(const Url *u, char *moved, int moved_max, const u8 *post, 
 
     if (post)
         fmt_str(req, sizeof req,
-                "POST %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: " BROWZER_UA "\r\n"
+                "POST %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: " BROWZER_UA "\r\n"
                 "Accept: text/html, text/plain, */*\r\n"
-                "Content-Type: application/x-www-form-urlencoded\r\nContent-Length: %u\r\n"
-                "Connection: close\r\n",
-                u->path, u->host, A->os_version(), (u32)postlen);
-    else
+                "Content-Type: %s\r\nContent-Length: %u\r\n"
+                "Connection: keep-alive\r\n",
+                u->path, u->host, A->os_version(), post->type, post->len);
+    else {
         /* A sound file is asked for from its first byte on, as browsers'
-         * players ask for one: some servers send recordings only so. */
+         * players ask for one: some servers send recordings only so.  Or
+         * the part asked for (web_range_from). */
+        sound = sound_file(u->path) || web_range_from || web_range_to;
+        if (web_range_to) fmt_str(range, sizeof range, "Range: bytes=%u-%u\r\n", web_range_from, web_range_to);
+        else fmt_str(range, sizeof range, "Range: bytes=%u-\r\n", web_range_from);
         fmt_str(req, sizeof req,
-                "GET %s HTTP/1.0\r\nHost: %s\r\nUser-Agent: " BROWZER_UA "\r\n"
-                "Accept: text/html, text/plain, */*\r\nIcy-MetaData: 1\r\n%sConnection: close\r\n",
-                u->path, u->host, A->os_version(), sound_file(u->path) ? "Range: bytes=0-\r\n" : "");
+                "GET %s HTTP/1.1\r\nHost: %s\r\nUser-Agent: " BROWZER_UA "\r\n"
+                "Accept: text/html, text/plain, */*\r\nIcy-MetaData: 1\r\n%sConnection: %s\r\n",
+                u->path, u->host, A->os_version(), sound ? range : "",
+                sound ? "close" : "keep-alive");
+    }
+    web_ranges = 0;
     for (n = 0; req[n]; n++) { }
     conn_write((const u8 *)req, n);
     {
         /* Cookies the site gave us before (cookie.c), then the blank line
          * that ends the headers. */
-        static char ck[JAR_HEADER];
-        int cn = cookie_header(u, ck, (int)sizeof ck);
-        if (cn) conn_write((const u8 *)ck, cn);
+        int cn = cookie_header(u, web_jar, (int)sizeof web_jar);
+        if (cn) conn_write((const u8 *)web_jar, cn);
         conn_write((const u8 *)"\r\n", 2);
     }
-    for (i = 0; post && i < postlen; i += 4096)        /* the form itself   */
-        conn_write(post + i, postlen - i < 4096 ? postlen - i : 4096);
+    if (post) {                                      /* the form itself, made as it goes */
+        u32 m = post->part(buf, sizeof s_io, 1);
+        while (m) { conn_write(buf, (int)m); m = post->part(buf, sizeof s_io, 0); }
+    }
     s_status = 0;
 
     filter_reset(1);
@@ -2171,11 +2321,17 @@ static int fetch_once(const Url *u, char *moved, int moved_max, const u8 *post, 
         /* An answer worked out before it is sent -- an AI's, say -- can
          * take a while to begin: a minute for the first byte, then fifteen
          * seconds of silence at most. */
-        n = conn_read(buf, sizeof buf, head_len || body ? 15000 : 60000);
-        if (n == 0) { whole = 1; break; }                /* they finished  */
+        n = web_read(buf, sizeof s_io, head_len || body ? 15000 : 60000);
+        if (n <= 0 && reused && !head_len && !s_stopped_by_esc) { web_conn_done(0); return -3; }   /* it had hung up meanwhile */
+        if (n == 0) {                                /* they finished */
+            whole = !(chunked || has_len) || complete;
+            if (!in_body) note(head_len ? "The server hung up in the middle of hello." : "The server hung up without saying a word.", C_ACCENT);
+            break;
+        }
         if (n < 0) {
             flush_word();
-            if (n == -1) note("It went quiet, so I stopped waiting.", C_ACCENT);
+            if (web_stopped()) { note("Stopped.", C_ACCENT); asked = 1; }
+            else if (n == -1) note("It went quiet, so I stopped waiting.", C_ACCENT);
             else {
                 fmt_str(line, sizeof line, "Cut off: %s.", A->conn_why());
                 note(line, C_ACCENT);
@@ -2184,26 +2340,26 @@ static int fetch_once(const Url *u, char *moved, int moved_max, const u8 *post, 
             break;
         }
 
-        for (i = 0; i < n; i++) {
-            if (in_body && media) {                      /* not a page: handed on whole */
-                body += (u32)(n - i);
-                if (!web_media_bytes(buf + i, n - i)) stopped = 1;
-                break;
-            }
-            if (in_body) {
-                body++;
-                if (!counting) body_byte(buf[i]);
-                continue;
-            }
-
-            head_len = 1;                                /* headers are coming */
-            if (head_byte(&hd, head, (int)sizeof head, buf[i])) {
+        i = 0;
+        if (!in_body) {
+            for (; i < n; i++) {
+                head_len = 1;                            /* headers are coming */
+                if (!head_byte(&hd, head, (int)sizeof head, buf[i])) continue;
+                {
                 char *ln = head, *end;
                 in_body = 1;
+                i++;
 
+                http11 = lower_eq(head, "HTTP/1.1", 8);
                 for (end = ln; *end && *end != ' '; end++) { }   /* HTTP/1.1 */
                 while (*end == ' ') end++;
                 while (*end >= '0' && *end <= '9') status = status * 10 + (*end++ - '0');
+                if (status >= 100 && status < 200 && status != 101) {
+                    /* "Go on", "early hints": not the answer, which follows */
+                    hd.len = hd.line = hd.skip = 0; hd.last = 0;
+                    status = 0; in_body = 0; i--;
+                    continue;
+                }
 
                 for (ln = head; *ln; ) {
                     for (end = ln; *end && *end != '\n'; end++) { }
@@ -2216,6 +2372,19 @@ static int fetch_once(const Url *u, char *moved, int moved_max, const u8 *post, 
                         cookie_set(u, ln + 11);
                     } else if (lower_eq(ln, "content-length:", 15)) {
                         clen = number_at(ln + 15);
+                        has_len = 1;
+                    } else if (lower_eq(ln, "transfer-encoding:", 18)) {
+                        char *v = ln + 18;
+                        while (*v == ' ') v++;
+                        chunked = lower_eq(v, "chunked", 7);
+                    } else if (lower_eq(ln, "connection:", 11)) {
+                        char *v = ln + 11;
+                        while (*v == ' ') v++;
+                        says_close = lower_eq(v, "close", 5);
+                    } else if (lower_eq(ln, "content-range:", 14)) {
+                        char *v = ln + 14;     /* bytes FIRST-LAST/ALL: the part asked for, or not */
+                        while (*v == ' ') v++;
+                        part_ok = lower_eq(v, "bytes ", 6) && number_at(v + 6) == web_range_from;
                     } else if (lower_eq(ln, "icy-metaint:", 12)) {
                         metaint = number_at(ln + 12);
                     } else if (lower_eq(ln, "icy-name:", 9)) {
@@ -2231,15 +2400,24 @@ static int fetch_once(const Url *u, char *moved, int moved_max, const u8 *post, 
                     }
                     ln = *end ? end + 1 : end;
                 }
+                if (chunked) has_len = 0;                /* the chunks say where it ends, not a length */
+                if (status == 204 || status == 304 || (has_len && !clen))
+                    complete = 1;                        /* no body to wait for */
                 if (s_pg) s_pg->status = status;
                 s_status = status;
+                web_ranges = status == 206 && part_ok;
 
                 if (status >= 300 && status < 400 && moved[0]) {
-                    conn_close();
-                    return 1;
+                    redirecting = 1;                     /* its body is read and dropped, to keep the line */
+                    break;
                 }
                 fmt_str(line, sizeof line, "%u  %s", (u32)status, ctype[0] ? ctype : "(no type given)");
-                note(line, status >= 200 && status < 300 ? C_DIM : C_ACCENT);
+                note(line, status >= 200 && status < 300 ? C_BUSY : C_ACCENT);
+                if (!s_pg && status >= 300) {            /* read out into the terminal: what it means, too */
+                    char why[128];
+                    http_code_line(why, sizeof why, status);
+                    note(why, C_ACCENT);
+                }
 
                 html = lower_eq(ctype, "text/html", 9) ||
                        lower_eq(ctype, "application/xhtml", 17);
@@ -2267,11 +2445,36 @@ static int fetch_once(const Url *u, char *moved, int moved_max, const u8 *post, 
                     counting = 1;
                 } else {
                     filter_reset(html);
-                    s_capture = html && s_pg && web_page_loaded && status >= 200 && status < 300;
+                    /* Any page, a 403 too: a site's "are you human?" page
+                     * is one, and its scripts are what j is for. */
+                    s_capture = html && s_pg && web_page_loaded;
                     if (s_capture) dom_begin();
+                    else if (s_pg) script_none();        /* the last page's scripts: not this one's */
+                }
+                break;
                 }
             }
         }
+        if (in_body && i < n && complete) over = 1;      /* bytes after an answer with no body */
+        if (in_body && i < n && !complete) {             /* the body: what is left of this read */
+            u8 *p = buf + i;
+            int m = n - i, k;
+            if (chunked) { m = dechunk(&ck, p, m); over = ck.over; }
+            else if (has_len && body + (u32)m > clen) { m = (int)(clen - body); over = 1; }
+            if (redirecting) body += (u32)m;
+            else if (media) { body += (u32)m; if (m && !web_media_bytes(p, m)) stopped = 1; }
+            else {
+                if (web_raw_id >= 0 && !counting && m > 0 && web_raw_ok) {   /* kept for the tab */
+                    if (!web_raw_len) web_raw_html = html;
+                    if (A->tabs_write(web_raw_id, web_raw_len, p, (u32)m)) web_raw_len += (u32)m;
+                    else web_raw_ok = 0;
+                }
+                for (k = 0; k < m; k++) { body++; if (!counting) body_byte(p[k]); }
+            }
+            if ((chunked && ck.done) || (has_len && body >= clen)) complete = 1;
+        }
+        if (complete) { whole = 1; break; }
+        if (redirecting && body > 65536) break;          /* a redirect with a book attached: not kept */
 
         if (s_pg) {
             s_pg->bytes = body;
@@ -2279,7 +2482,7 @@ static int fetch_once(const Url *u, char *moved, int moved_max, const u8 *post, 
                 said = body;
                 if (clen && media) fmt_str(line, sizeof line, "loading... %u KB of %u KB", body >> 10, clen >> 10);
                 else fmt_str(line, sizeof line, "loading... %u bytes", body);
-                note(line, C_DIM);
+                note(line, C_BUSY);
             }
         }
         if (stopped || s_refresh_go) break;
@@ -2293,7 +2496,15 @@ static int fetch_once(const Url *u, char *moved, int moved_max, const u8 *post, 
     }
 
     flush_word();
-    conn_close();
+    /* An Esc pressed while it came and not yet seen (a page that came in
+     * one read, a redirect): stopped here, before anything follows. */
+    if (!asked && web_stopped()) { note("Stopped.", C_ACCENT); asked = 1; }
+    /* Ended cleanly, with nothing after its end: the next request to this
+     * server uses it.  Anything else, and it is hung up. */
+    web_conn_done(complete && http11 && !says_close && !over && !media && !stopped && !asked && !s_refresh_go);
+    if (!in_body) return -1;                         /* no answer at all: why is in the note */
+    if (asked && redirecting) return -1;
+    if (redirecting) return 1;
     if (s_capture) {
         s_capture = 0;
         dom_end();
@@ -2321,7 +2532,7 @@ static int fetch_once(const Url *u, char *moved, int moved_max, const u8 *post, 
 /* Fetch url, following redirects, into the terminal (pg 0) or a page.
  * The address it finally came from goes into pg->url, which is what
  * relative links on it are relative to. */
-static int get(const char *url, Page *pg, const u8 *post, int postlen)
+static int get(const char *url, Page *pg, const Post *post)
 {
     Url u;
     char moved[URL_PATH_MAX];
@@ -2339,7 +2550,7 @@ static int get(const char *url, Page *pg, const u8 *post, int postlen)
     if (!pg) term_plain(1);
     for (hops = 0; hops < 5; hops++) {
         if (pg) url_text(&u, pg->url, (int)sizeof pg->url);
-        r = fetch_once(&u, moved, sizeof moved, post, postlen);
+        r = fetch_once(&u, moved, sizeof moved, post);
         if (r != 1) {
             if (!pg) term_plain(0);
             s_pg = keep;
@@ -2353,7 +2564,7 @@ static int get(const char *url, Page *pg, const u8 *post, int postlen)
         }
         /* After a form, "see over there" means go and look, not send it
          * again -- except 307 and 308, which mean send it there too. */
-        if (s_status != 307 && s_status != 308) { post = 0; postlen = 0; }
+        if (s_status != 307 && s_status != 308) post = 0;
         {   /* "/x", "x", "//host/x" or a whole address: from where it was said */
             char here[URL_MAX], full[URL_MAX];
             int was_secure = u.secure;
@@ -2374,9 +2585,6 @@ static int get(const char *url, Page *pg, const u8 *post, int postlen)
     return 0;
 }
 
-void http_fetch(const char *url) { (void)get(url, 0, 0, 0); }
-int  http_page(const char *url, Page *pg) { return get(url, pg, 0, 0); }
-int  http_load(const char *url, Page *pg, const u8 *post, int postlen)
-{
-    return get(url, pg, post, postlen);
-}
+void http_fetch(const char *url) { (void)get(url, 0, 0); }
+int  http_page(const char *url, Page *pg) { return get(url, pg, 0); }
+int  http_load(const char *url, Page *pg, const Post *post) { return get(url, pg, post); }

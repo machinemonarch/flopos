@@ -6,7 +6,8 @@
  * -- the shell -- without answering a riddle first.  Every answer is
  * correct.  He has stopped checking.
  *
- * There is nothing here clever enough to write a riddle, so they are
+ * He writes the riddle himself, with his model (wizsay_riddle).  When he
+ * can't -- no FPU, no WIZARD.WIZ, or what he wrote doesn't end -- it is
  * assembled: a question word, then adjectives, nouns and verbs drawn from
  * word lists into one of a few dozen shapes, in whatever order the shape
  * puts them.  What gets drawn is decided by the clock: the CMOS time and
@@ -156,11 +157,16 @@ static void suffix_s(char *out, int cap, const char *w)
 
 #define RIDDLE_MAX 160
 
-static void make_riddle(char *out)
+static void pump(void) { main_pump(0); }
+
+/* 1 if he wrote it himself; 0 if it came from the shapes below. */
+static int make_riddle(char *out, void (*between)(void))
 {
     const char *s = pick(s_shape, N_OF(s_shape));
     char word[32];
     int n = 0;
+
+    if (wizsay_riddle(out, RIDDLE_MAX, between)) return 1;   /* his own, when he is in */
 
     while (*s && n < RIDDLE_MAX - 32) {
         const char *w = 0;
@@ -185,6 +191,7 @@ static void make_riddle(char *out)
         out[n++] = *s++;
     }
     out[n] = 0;
+    return 0;
 }
 
 /* ---- the wizard ------------------------------------------------------------
@@ -334,7 +341,11 @@ static void draw_away(int x0, int y0)
 }
 
 /* ---- the box ---------------------------------------------------------------- */
-#define LINES_MAX 4
+/* Rows enough for the longest riddle (RIDDLE_MAX) on the narrowest box
+ * (49 letters, 320x200): a row is broken at its last space, or mid-word
+ * when that space would leave the row less than half full, so every row
+ * but the last holds at least 24 letters. */
+#define LINES_MAX 7
 
 static int wrap(const char *s, char lines[LINES_MAX][64], int width)
 {
@@ -345,7 +356,7 @@ static int wrap(const char *s, char lines[LINES_MAX][64], int width)
         take = len;
         if (take > width) {
             for (take = width; take > 0 && s[take] != ' '; take--) { }
-            if (take == 0) take = width;
+            if (take * 2 < width) take = width;
         }
         for (i = 0; i < take && i < 63; i++) lines[n][i] = s[i];
         lines[n][i] = 0;
@@ -445,6 +456,56 @@ static void tell_wire(const Gate *g)
 
 static Gate s_g;
 static u32  s_t0;
+static char s_ready[RIDDLE_MAX];         /* written while the boot screen was up */
+
+/* At boot, while the narration is up: the first gate's riddle, so nobody
+ * waits on the dark for it.  1 if he wrote it himself. */
+int wizard_think(void)
+{
+    reckon();
+    return make_riddle(s_ready, boot_breathe);
+}
+
+/* While he thinks up the riddle the dark closes in from the edges to the
+ * middle, with a soft dithered rim, until the screen is black. */
+#define CLOSE_MS 1800
+static void closing(u8 *c, int w, int h, u32 t)
+{
+    static const u8 bay[4][4] = { { 0, 8, 2, 10 }, { 12, 4, 14, 6 }, { 3, 11, 1, 9 }, { 15, 7, 13, 5 } };
+    u32 e = ms_now() - s_t0;
+    int R0 = isqrt32((u32)(w * w / 4 + h * h / 4)) + 1, cx = w / 2, cy = h / 2;
+    int u, r, band, y, x, k;
+    int thr[16];
+    (void)t;
+    if (e >= CLOSE_MS) { memset8(c, 0, (usize)(w * h)); return; }
+    u = (int)(e * 1024 / CLOSE_MS);
+    r = (int)(((long long)R0 * (1024 * 1024 - u * u)) >> 20);     /* slow, then faster */
+    band = R0 / 5;
+    for (k = 0; k < 16; k++) {
+        int tk = r - band * (2 * k + 1) / 32;
+        thr[k] = tk > 0 ? tk * tk : -1;
+    }
+    for (y = 0; y < h; y++) {
+        int dy = y - cy, d2y = dy * dy, xo, xi;
+        u8 *row = c + y * w;
+        if (d2y >= r * r) { memset8(row, 0, (usize)w); continue; }
+        xo = isqrt32((u32)(r * r - d2y));                           /* black beyond */
+        xi = (r - band) > 0 && d2y < (r - band) * (r - band) ? isqrt32((u32)((r - band) * (r - band) - d2y)) : 0;
+        if (cx - xo > 0) memset8(row, 0, (usize)(cx - xo));
+        if (cx + xo < w) memset8(row + cx + xo, 0, (usize)(w - cx - xo));
+        for (k = 0; k < 2; k++) {                                   /* the rim, dithered, each side */
+            int x0 = k ? cx + xi : cx - xo, x1 = k ? cx + xo : cx - xi;
+            if (!xi && k) break;
+            if (!xi) x1 = cx + xo;
+            if (x0 < 0) x0 = 0;
+            if (x1 > w) x1 = w;
+            for (x = x0; x < x1; x++) {
+                int dx = x - cx;
+                if (dx * dx + d2y > thr[bay[y & 3][x & 3]]) row[x] = 0;
+            }
+        }
+    }
+}
 
 static void gate_frame(void) { draw_gate(&s_g, ms_now() - s_t0); }
 
@@ -458,7 +519,16 @@ void wizard_gate(int lock)
     term_cursor(0);                      /* the terminal has nothing to type into yet */
     if (lock) term_hide(1);              /* nothing of the shell shows meanwhile */
     reckon();
-    make_riddle(riddle);
+    if (s_ready[0]) {                    /* written at boot already */
+        memcpy8(riddle, s_ready, sizeof riddle);
+        s_ready[0] = 0;
+    } else {
+        g_frame_fx = closing;            /* the dark closes in while he thinks */
+        make_riddle(riddle, pump);
+    }
+    mood_hold(1);                        /* black, then up out of it with the gate */
+    vga_fade_out(8);
+    g_frame_fx = 0;
 
     inner = (term_cols() < 60 ? term_cols() : 60) - 4;
     s_g.away = lock && luck() % 3 == 0;
@@ -474,9 +544,13 @@ void wizard_gate(int lock)
     s_g.stage = s_g.away ? 0 : 1;
     s_g.done = 0;
 
+    screen_start();                      /* at the start, the screen switched again while still black */
+    s_t0 = ms_now();
     draw_gate(&s_g, 0);
     main_pump(1);
-    if (!lock) mood_apply_palette(28);   /* he comes up out of the dark    */
+    mood_apply_palette(28);              /* he comes up out of the dark    */
+    mood_hold(0);
+    screen_check_soon();                 /* and at the start, a second later, the screen looked at again */
     tell_wire(&s_g);
 
     while (!s_g.done) {

@@ -12,39 +12,40 @@ here          where you are
 
 [mood]
 mood          the next colours for the background
-mood NAME     one of still, warm, deep, dusk, void
+mood NAME     one of still, warm, deep, dusk, void,
+              fibonacci, tunnel, fractal, activematrixman
   mood dusk
 
 [whaaat]
 whaaat        through the hole in the screen; again to come back
-
-[listen]
-listen        the next rhythm: jungle, breaks, drift, acid, temple, spiral
 
 [gibson]
 gibson        whether the keys make sounds
 gibson on     every key a thumpy pair of phone tones, like a film's mainframe
 gibson off    quiet keys again
 
-[sound quiet]
+[sound quiet listen]
 sound         music on
 quiet         music off
+listen        the next rhythm
+listen NAME   that rhythm: jungle, breaks, drift, acid, temple, spiral
 
 [quirks]
 quirks        stop the text misbehaving, or let it again
 
 [squint]
-squint        the next text size: easy, large, close, fine
+squint        the next text size: easy, roomy, close, fine
 
 [keyboard]
 keyboard        which layout is in use, and the others
 keyboard CODE   use another one
   keyboard de
-  keyboard us
-Lost? Ctrl-Shift-F1 lists them all, from anywhere.
+  keyboard kr     Korean: letters join into syllables
+Alt and Shift together switch a second alphabet to Latin and back.
+Lost? Ctrl-Shift-F2 lists them all, from anywhere.
 
 [screen]
-screen          which size is on
+screen          the other size
 screen big      800x600
 screen small    320x200
 Ctrl-Shift-F5 switches the screen again, from anywhere.
@@ -56,10 +57,10 @@ wide          at 320x200: fill the panel, or put it back
 time          the time, the date, how long awake, the clock's battery
 
 [sys]
-sys           processor, speed, memory, screen, panel
+sys           processor, speed, memory, screen, panel, sound, what it started from
 
-[goaway]
-goaway        wipe the screen
+[clear]
+clear         wipe the screen
 
 [version]
 version       which FLOPOS this is
@@ -68,9 +69,12 @@ version       which FLOPOS this is
 help          the everyday words
 WORD help     a few lines about one of them
   ping help
+Tab finishes a word or app name; Tab again, the next one.
 
 [remember]
-remember      write everything to the floppy now
+remember      write the journal and settings now, to the disk FLOPOS started from
+Never to another floppy: leave with another one in, and FLOPOS asks
+for the first one back (Enter) or leaves without saving (Esc).
 
 [journal]
 journal       what was written down, and the words not known
@@ -82,6 +86,8 @@ network       the connection: card, address, automatic or by hand
 [clock]
 clock         the time, where it came from, and how far to trust the network
   signed time (NTS) first; Tab goes round, Enter changes, Esc leaves
+  zone: Enter an hour on, Left and Right a quarter; summer time Europe's or none
+  set by itself at the first connection after an address, within 45 s
 
 [apps]
 apps          the programs on the floppy; type a name to run one
@@ -114,11 +120,12 @@ card raw      their bytes as well
 net           switch the network card on and say what was found
 
 [dsp]
-dsp           a chime through the Sound Blaster, and its real rate
+dsp           a chime through the Sound Blaster, and its real rate;
+              whether music plays in 16 bits
 
 [ip]
-ip                       address, mask, way out, name server
-ip ADDR MASK WAY         set them by hand
+ip                       address, mask, gateway, name server
+ip ADDR MASK GATEWAY     set them by hand
 ip dhcp                  ask the network again
 ip names ADDR [PORT]     another name server
 ip drop N                for testing: lose every Nth frame (0 stops)
@@ -128,13 +135,21 @@ ip drop N                for testing: lose every Nth frame (0 stops)
 crypto        check the encryption against known answers, and time it
 
 [wire]
-wire          the serial line: its settings and traffic
+wire          the serial line: on or off, its settings and traffic
+wire on       this session goes down the wire, and it can type here
+wire off      nothing goes out, nothing is taken in (as a new floppy is)
+The choice is kept. Off, nobody with a cable can read or type.
 
 [speed]
 speed         where each frame's time goes
 
 [disk]
 disk          read the floppy's first sector back
+
+[pull]
+pull          take a new build over the serial wire onto this floppy
+The wire must be on (wire on). Not when started from the hard disk.
+For the PC's tools/laptop/push.py. Nothing sent for 30 s: back here.
 
 [frames]
 frames        draw the frame pieces
@@ -148,7 +163,12 @@ browzer               the web, starting at your bookmarks
 browzer ADDRESS       go straight there; words search DuckDuckGo
 browzer fetch ADDRESS a page as text, here
 Inside: g go, / find, Tab next link, Enter follow, Backspace back,
-b bookmark, h bookmarks, j allow scripts, s stop music, Esc leave.
+b bookmark, h home, m bookmarks, j allow scripts, s stop music,
+Ctrl-S save the link or page to the inventory,
+c certificate, r reload, Shift-T tabs, Esc stop, Esc again leave.
+In a form box: type at once, Ctrl-V pastes, Ctrl-Enter sends.
+Space ticks a tick box. Saving: Enter saves into the folder shown.
+Pictures come after the page (JPEG, PNG, GIF, WebP, SVG); Esc stops them.
 
 [scribe]
 scribe              a new document
@@ -156,15 +176,84 @@ scribe NAME         open or start NAME.MD in the inventory
 scribe FOLDER/NAME  the same, in a folder
 Inside: Ctrl-S save, Ctrl-O open, Ctrl-B/I/U styles,
 Ctrl-M the Markdown view, Esc leave.
+A .TXT or .NFO is plain text, kept in the characters it came in.
+Up to 80,000 letters; a longer file opens read-only.
+
+[owl]
+owl                 choose a book from the drives
+owl NAME            read a book: an EPUB, or a PDF; or a .TXT or .NFO
+                    (the inventory opens books in owl too)
+Inside: Left Right page, Up Down line, G go to a per cent,
+B bookmark (Shift-B back to it), Home End, Esc leave,
+C the contents, O open another book.
+A PDF shows its real pages, the text as wide as the window:
++ - zoom, arrows move, G go to a page, T its words as text and back.
+An EPUB shows its cover, headings and pictures.
+It remembers where you were in each book.
+A .TXT wraps at words; an .NFO keeps its lines and DOS's box art.
 
 [maelcum]
 maelcum             backup to an audio cassette
 maelcum save [NAME] ready to write, everything or one file
 maelcum load [NAME] listening, everything or one file
-Inside: W write, R read, G tape sleeve, S stop, Esc leave.
+Inside: W write, R read, M other disk, G tape sleeve, S stop, Esc leave.
 
 [inventory]
 inventory           your files and folders
 inventory FOLDER    start in a folder
-Inside: Enter open, W write, N new folder, R rename, M move, D drop,
-Esc leave.
+inventory CD:       start on the CD in the drive (read only)
+One device at a time: FDD (the floppy), HDD (the CF card) or CD; it opens
+on the one FLOPOS started from, and Tab (Shift-Tab back) goes to the next.
+Inside: Enter open, W write, N new folder, M rename, Del remove (asks
+first; folders with all in them), H sizes (Shift-H thousands or 1024s),
+R refresh, Esc leave.  Shift with the arrows marks things.
+C copies the marked (or the one you are on), X cuts them: they wait, in
+orange-yellow at the bottom, while you Tab to a device and walk to a
+folder (N makes one and goes in).  The list ends in an empty line, where
+the bar lands while they wait: P there puts them in the folder shown; P
+on a folder, into that folder.  Esc forgets them.  A copy shows how far
+it has got in per cent; Esc asks: Y stops it at once and removes the
+unfinished copy, N or Esc and it goes on.  Meanwhile you can look about (move,
+mark, folders, Tab, R); Del C X P N M wait for it, and opening a
+document or book, or W, asks first: Y stops it the same way, then
+opens.  One
+that will not fit is refused before anything is written, and a copy that
+fails turns its line red, the reason under it.  Nothing is written over:
+a name already there gets a number, "Notes (2).md".  A CD is only read.  Everything opens on
+any device. Names up to 255 letters; letters a disk can't keep (: ? and
+the like) become _.
+A music CD lists its tracks: Enter plays one and those after it,
+Space pauses, S stops, Ctrl-Left Right tracks (Ctrl-Shift 10 s).
+Sound and song files play the same way, any size (a tracker song to
+7 MB, over 1 MB it stops for a page's scripts; on a CD the folder's
+others follow). It plays
+on when the inventory closes; the HUD (Ctrl-Shift-F10) shows it:
+Ctrl with Space pauses, S stops (again: the bar goes), Left Right
+tracks, Up Down volume; Ctrl-Shift 10 s, songs too. On the laptop's card it plays
+in 16 bits, up to 44.1 kHz. The bar says how far in and how long (1:23 / 3:55);
+~ before the length: guessed from the size.
+Books (.epub, .pdf) and .nfo files open in owl, documents (.md, .txt)
+in scribe; Esc there comes back here.
+Over the keys, a line for each device that is there -- FDD, HDD,
+CD -- with how full it is; one put in shows up by
+itself within two seconds.
+Under the keys, each in its own frame: details of the row you are on
+(size, date, and a moment later what it is -- a song's tags and
+length, a picture's size, a PDF's pages), the music playing, and at
+the foot the status: a copy's progress and what the keys say.
+
+[decreasemehere]
+decreasemehere      put FLOPOS on a hard disk, one of two ways:
+f  Full Delulu: one FAT32 partition over the whole disk, everything
+   on the floppy copied in. All else on the disk is destroyed; it
+   asks twice.
+p  Promote me, on a disk with FLOPOS already: the system new from
+   this floppy; your inventory, journal, settings, bookmarks and
+   sites stay as they are.
+Started from the hard disk, it takes the FLOPOS floppy in the drive
+and promotes that disk; it will not wipe the disk it runs from.
+When it is done: take the floppy out, then restart.
+
+[stereo]
+stereo              a tone in the left ear, then the right, three
+                    times; Esc or Ctrl-C stops

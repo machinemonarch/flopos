@@ -10,8 +10,11 @@
  *   fuzz SEEDS RUNS [SEED] [OUT]     many damaged inputs
  *   fuzz --one FILE [MODE]           one input exactly, to look at a find
  *
+ * An input that takes over 20 seconds (FUZZ_SLOW: other seconds) is kept
+ * as a hang.
+ *
  * Each target (audio.c, tracker.c, ...) is linked with this file and
- * gives fuzz_one().  test/fuzz/run.py builds and runs them all.
+ * gives fuzz_one().  test/fuzz/fuzz.py builds and runs them all.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -121,14 +124,15 @@ static u32 damage(u8 *b, u32 len)
     return len;
 }
 
-/* A target may have a job of its own (tls: record a real conversation). */
+/* A target may have a job of its own (tls --record: a real conversation
+ * kept; revoke --check: its rules for an unset clock tried one by one). */
 extern int fuzz_extra(int argc, char **argv) __attribute__((weak));
 
 int main(int argc, char **argv)
 {
-    u32 runs, r;
+    u32 runs, r, slow = getenv("FUZZ_SLOW") ? (u32)atoi(getenv("FUZZ_SLOW")) : 20;
     signal(SIGALRM, on_alarm);
-    if (fuzz_extra && argc >= 2 && !strcmp(argv[1], "--record")) return fuzz_extra(argc, argv);
+    if (fuzz_extra && argc >= 2 && (!strcmp(argv[1], "--record") || !strcmp(argv[1], "--check"))) return fuzz_extra(argc, argv);
 
     if (argc >= 3 && !strcmp(argv[1], "--one")) {
         FILE *f = fopen(argv[2], "rb");
@@ -136,9 +140,9 @@ int main(int argc, char **argv)
         s_cur = malloc(fuzz_max);
         s_cur_len = (u32)fread(s_cur, 1, fuzz_max, f);
         fclose(f);
-        s_cur_mode = argc > 3 ? (u32)atoi(argv[3]) : 0;
+        s_cur_mode = argc > 3 ? (u32)strtoul(argv[3], 0, 10) : 0;
         s_out = "/dev";                              /* nothing to keep: it is the find */
-        alarm(20);
+        alarm(slow);
         fuzz_one(s_cur, s_cur_len, s_cur_mode);
         printf("ok\n");
         return 0;
@@ -157,7 +161,7 @@ int main(int argc, char **argv)
         s_cur_len = r < (u32)s_nseed * 8 && (r & 7) == 0 ? s_seed_len[s]      /* some as they are */
                                                          : damage(s_cur, s_seed_len[s]);
         s_cur_mode = rnd();
-        alarm(20);
+        alarm(slow);
         fuzz_one(s_cur, s_cur_len, s_cur_mode);
         alarm(0);
     }

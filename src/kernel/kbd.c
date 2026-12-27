@@ -51,26 +51,7 @@ static u16 modifier_bits(void)
     return m;
 }
 
-/* Unstick the keyboard controller.
- *
- * The 8042 holds one byte in its output buffer and will not assert IRQ1
- * again until that byte is read.  If a key is pressed while the line is
- * masked -- which it is for the whole of a BIOS disk call -- the interrupt
- * edge that would have delivered it is lost when the controller is
- * reinitialised afterwards, and the byte sits there forever.  The keyboard
- * is then dead for good, while everything on another IRQ carries on
- * perfectly, which makes it look like anything but what it is.
- *
- * Draining the buffer is all it takes.  Harmless if there is nothing in it.
- */
 void kbd_irq(void);
-
-void kbd_resync(void)
-{
-    int guard = 0;
-    while ((inb(0x64) & 1) && ++guard < 64) (void)inb(0x60);
-    s_ext = 0;
-}
 
 /* After the BIOS has had the machine: anything typed meanwhile is still
  * sitting in the controller, holding its interrupt line up.  Hand it to
@@ -144,9 +125,17 @@ void kbd_irq(void)
 
     if (!s_down[code]) {                 /* drop the hardware auto-repeat  */
         if (code == 0x44 && !release && s_ctrl && (s_shift_l || s_shift_r)) { g_hud_toggle = 1; g_chime = hud_shown() ? 2 : 1; return; }
-        if (code == 0x3B && !release && s_ctrl && (s_shift_l || s_shift_r)) { g_kbpick_open = 1; return; }
+        if (code == 0x3C && !release && s_ctrl && (s_shift_l || s_shift_r)) { g_kbpick_open = 1; return; }
         if (code == 0x3F && !release && s_ctrl && (s_shift_l || s_shift_r)) { g_screen_again = 1; return; }
         if (code == 0x2E && s_ctrl) g_ctrl_c = 1;  /* noticed at once, by whoever is busy (the wizard) */
+        /* Esc is noticed at once by whoever is busy (a script running,
+         * room_tick; a wait for the network, conn.c): g_esc_hit, from
+         * here until the Esc is taken off the queue.  One waiting is
+         * enough: more pressed meanwhile add nothing. */
+        if (code == 0x01) {
+            if (g_esc_hit) goto held;
+            g_esc_hit = 1;
+        }
         g_tw_key = (u8)(code + 1);           /* gibson, if it is on */
         u8 nxt = (u8)((s_head + 1) % QLEN);
         if (nxt != s_tail) {
@@ -160,6 +149,7 @@ void kbd_irq(void)
             s_rep_at = ms_now() + REP_FIRST;
         } else s_rep_code = 0;               /* another key ends a repeat */
     }
+held:
     s_down[code] = 1;
 
     /* Ctrl+Alt+Del always works, whatever else has gone wrong. */
@@ -167,6 +157,7 @@ void kbd_irq(void)
 }
 
 volatile u8 g_ctrl_c;
+volatile u8 g_esc_hit;
 
 int kbd_event(void)
 {
@@ -175,11 +166,14 @@ int kbd_event(void)
         if (s_tail == s_head) {
             u32 now = ms_now();
             u16 r = s_rep_code;
+            g_esc_hit = 0;               /* none waiting (one the full queue had no room for, too) */
+            if (s_tail != s_head) continue;  /* a key came this very moment: taken as any other */
             if (!r || !s_down[r & 0x7F] || (s32)(now - s_rep_at) < 0) return -1;
             s_rep_at = now + REP_EVERY;
             e = r | modifier_bits();
         } else {
             e = s_queue[s_tail];
+            if (KEV_SCAN(e) == SC_ESC) g_esc_hit = 0;   /* handed over: whoever takes it knows */
             s_tail = (u8)((s_tail + 1) % QLEN);
         }
         if (kbpick_takes_keys()) { kbpick_key(e); continue; }   /* the keyboard window */

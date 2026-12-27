@@ -122,7 +122,8 @@ void room_main(u32 len)
         for (i = 0; i < 8 && 1 + i < len; i++) now.u |= (u64)m[1 + i] << (8 * i);
         s_srclen = 0;
         s_ready = 0;
-        engine_init(&s_vm, (u8 *)heap, ROOM_GAP1 - heap, now.d - (f64)host_ms());
+        g_gc_every = (ROOM_GAP1 - heap) / 4;   /* as when the song's megabyte was the heap's top: no sweep comes sooner */
+        engine_init(&s_vm, (u8 *)heap, ROOM_SONG - heap, now.d - (f64)host_ms());
         s_ready = 1;
         answer(A_OK, 0);
     }
@@ -209,6 +210,12 @@ void room_main(u32 len)
     default:
         answer(A_THREW, "a task the room did not understand");
     }
+    /* Between tasks nothing is held in C: the heap is swept here if it is
+     * filling.  The sweep inside the scripts comes every 1024 steps of a
+     * task, and a page that draws itself twenty times a second in short
+     * tasks (requestAnimationFrame) never reached it: its leftovers filled
+     * the room in a minute or two. */
+    if (s_ready && r == ENGINE_OK) gc_maybe(&s_vm);
     answer(r == ENGINE_OK ? A_OK : r == ENGINE_SYNTAX ? A_SYNTAX : r == ENGINE_TIME ? A_TIME :
            r == ENGINE_ROOM ? A_ROOM : A_THREW, r ? err : 0);
 }

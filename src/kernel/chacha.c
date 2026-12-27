@@ -61,6 +61,7 @@ void chacha20_xor(const u8 key[32], u32 counter, const u8 nonce[12],
     u32 i, j;
 
     for (i = 0; i < len; i += 64) {
+        if (!(i & 4095)) busy_breathe();     /* a record is up to 16 KB: the screen now and then */
         chacha20_block(key, counter++, nonce, ks);
         for (j = 0; j < 64 && i + j < len; j++) out[i + j] = in[i + j] ^ ks[j];
     }

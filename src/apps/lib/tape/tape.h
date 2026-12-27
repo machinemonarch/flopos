@@ -16,7 +16,10 @@
  *
  *      A5 5A   what follows is a block
  *      type    1 the file's name and size, 2 a piece of it, 3 the end
- *      seq     which piece, two bytes, lowest first
+ *      seq     two bytes: which piece (0 to 255), then which file of the save
+ *              (a piece past a file's 256th carries the rest of its number in
+ *              the type's upper half: 0x12 is pieces 256 to 511, up to 0xF2.
+ *              Files up to 64 KB never use it, so their tapes are as before.)
  *      len     how many bytes follow, two bytes (at most TAPE_PIECE)
  *      ...     the bytes
  *      crc     CRC-16/CCITT of type..bytes, two bytes

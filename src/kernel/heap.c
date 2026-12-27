@@ -39,10 +39,11 @@ void heap_init(void)
     u32 kb = BOOTINFO_EXTKB;
 
     /* From the end of the kernel to what the BIOS counted, but never past
-     * 9MB: the apps' area starts at 12MB, and a lying BIOS should not get
-     * us a fault.  The kernel itself needs memory above 1MB to run at all
-     * (start.S stops without it), so there is no low fallback any more. */
-    if (kb > 8192) kb = 8192;
+     * 7.5MB: the tabs come next (tabstore.c), then the music player's box,
+     * then at 12MB the apps; and a lying BIOS should not get us a fault.
+     * The kernel itself needs memory above 1MB to run at all (start.S
+     * stops without it), so there is no low fallback any more. */
+    if (kb > 6656) kb = 6656;
     s_base = s_next = ((u32)_bss_end + 15u) & ~15u;
     s_limit = 0x00100000u + kb * 1024u;
     if (s_limit < s_base + NEED_KB * 1024u || !memory_is_real(s_base))

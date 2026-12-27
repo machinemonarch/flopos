@@ -37,6 +37,23 @@ _start16:
 
         movb    %dl, 0x502              /* boot drive, as handed to us     */
 
+.ifdef FLOPOS_DIAG
+        /* Test builds: how fast the processor runs a 2-instruction loop
+         * before FLOPOS has touched anything (kmain says it on the wire,
+         * next to the same loop timed there): the second of two goes. */
+        movw    $2, %si
+9:      .byte   0x0F, 0x31              /* rdtsc */
+        movl    %eax, %ebx
+        movl    $1000, %ecx
+8:      decl    %ecx
+        jnz     8b
+        .byte   0x0F, 0x31
+        subl    %ebx, %eax
+        movl    %eax, 0x5F0
+        decw    %si
+        jnz     9b
+.endif
+
 /* ---- how much RAM is there above 1MB? ---------------------------------
  * Three ways, oldest last, because a 1996 BIOS may answer any one of them
  * and stay silent on the others.
@@ -299,17 +316,36 @@ pm_start:
         /* On the floppy the kernel proper is packed (tools/build/mkimage.py
          * fills in kpack_bytes): unpack it up, with the copy of the
          * unpacker kept down here.  Unpacked (straight from the build), copy
-         * it.  A kernel that does not unpack whole is damaged: stop. */
+         * it.  A kernel that does not unpack whole is damaged: stop.
+         * Packed as "FLZ2" its jumps were stored as places and are turned
+         * back before the checksum is taken (inflate.c, jumps_back); as
+         * "FLZ1" it is unpacked as it is; anything else is damage. */
         movl    kpack_bytes, %ecx
         testl   %ecx, %ecx
         jz      1f
+        /* The unpacker's work area is memory, not part of the file
+         * (linker.ld, .lowbss): cleared here, as it counts on. */
+        pushl   %ecx
+        movl    $_lowbss_start, %edi
+        movl    $_lowbss_end, %ecx
+        subl    %edi, %ecx
+        xorl    %eax, %eax
+        shrl    $2, %ecx
+        rep     stosl
+        popl    %ecx
         movl    $_high_end, %eax
         subl    $_high_start, %eax
         pushl   %eax
         pushl   $_high_start
         pushl   %ecx
         pushl   $_high_lma + 8
-        call    boot_inflate
+        movl    $boot_inflate_jumps, %edx
+        cmpl    $0x325A4C46, _high_lma          /* "FLZ2" */
+        je      3f
+        movl    $boot_inflate, %edx
+        cmpl    $0x315A4C46, _high_lma          /* "FLZ1" */
+        jne     halt
+3:      call    *%edx
         addl    $16, %esp
         movl    $_high_end, %ecx
         subl    $_high_start, %ecx
@@ -341,7 +377,7 @@ halt:   cli
         jmp     halt
 
 /* What mkimage.py needs to pack the kernel: where the front part ends (the
- * rest is packed, as zlib after "FLZ1" and its size) and, filled in by it,
+ * rest is packed, as zlib after "FLZ2" and its size) and, filled in by it,
  * how many packed bytes follow. */
         .section .lowdata, "aw"
         .globl  kpack_bytes

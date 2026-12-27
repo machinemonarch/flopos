@@ -43,17 +43,20 @@
 #include "tape.h"
 #include "sleeve.h"
 
-#define PIECES   255                     /* a file's most blocks: 65280 bytes */
+#define PIECES   4096                    /* a file's most blocks: 1 MB (the tape counts them in two bytes) */
 #define FILE_MAX (PIECES * TAPE_PIECE)
 #define MAXF     200
 #define MAXD     64
-#define HEAD_OLD (INV_PATH + 16)         /* a header before packing came    */
-#define HEAD_LEN (INV_PATH + 20)
+/* A path on tape has 80 bytes, as it always had (INV_PATH was 80): a
+ * longer one is not offered for saving. */
+#define TAPE_PATH 80
+#define HEAD_OLD (TAPE_PATH + 16)         /* a header before packing came    */
+#define HEAD_LEN (TAPE_PATH + 20)
 #define SEAL_PRE 26                      /* a sealed header's open part: mark, cipher, place, save, rounds, salt */
 #define HEAD_SEAL (SEAL_PRE + HEAD_LEN + 16)
 #define SEAL_MARK 0xEC                   /* no name starts with this       */
 #define KEY_ROUNDS 10000u                /* about two seconds on the laptop */
-#define ARENA    (800 * 1024)            /* more than a floppy has free    */
+#define ARENA    (1088 * 1024)           /* one backup: a file of 1 MB and 64 KB of small ones beside it */
 
 enum { ST_NONE, ST_PART, ST_SAME, ST_DIFF, ST_BACK, ST_BAD };
 enum { M_IDLE, M_PICK, M_ARMED, M_WRITE, M_WROTE, M_READ, M_RESULT };
@@ -89,7 +92,10 @@ static const Api *A;
 static File s_f[MAXF];
 static int  s_nf;
 static int  s_big;                       /* files too long for a tape, left out */
-static u8   s_disk[ARENA], s_pack[ARENA], s_tape[2 * ARENA];
+static int  s_left;                      /* ticked, but more than one backup holds: left out */
+/* What a tape gives needs the most: each file as it was, its pieces as they
+ * came (packed, sealed) and what opening those gives: three times a backup. */
+static u8   s_disk[ARENA], s_pack[ARENA], s_tape[3 * ARENA + 16 * MAXF];
 static u32  s_disk_n, s_pack_n, s_tape_n;
 static char s_dirs[MAXD][INV_PATH];
 static int  s_ndirs, s_dir_at;
@@ -108,6 +114,8 @@ static int card_take(int listen)
     return listen ? A->audio_listen(TAPE_RATE, s_line) : A->audio_open(TAPE_RATE);
 }
 static void card_done(void) { A->audio_close(); A->hush(1); }
+static int s_drv;                        /* which disk: 0 the one FLOPOS started from, 1 the other (M) */
+static const char *disk_now(void) { return A->disk_hard() != s_drv ? "HDD" : "FDD"; }
 static int s_dest = -2;                  /* restore into: -2 a folder named by the date, -1 where each came from, or a folder */
 static int s_auto = -1;                  /* that new folder, once this read has made it */
 static int s_menu, s_pick;               /* a list is open (1 the jobs, 2 the ciphers), and the line it is on */
@@ -152,7 +160,7 @@ static const char *const s_alg_what[3] = {
     "(128-bit key, not quantum-safe; slow)",
 };
 static const char *const s_job_name[2] = { "Standard Backup", "Pick & Mix" };
-static const char *const s_job_what[2] = { "(everything of yours on this floppy)", "(only what you tick, after W)" };
+static const char *const s_job_what[2] = { "(everything of yours on this disk)", "(only what you tick, after W)" };
 
 /* ---- small things ----------------------------------------------------------- */
 static int up(int c) { return c >= 'a' && c <= 'z' ? c - 'a' + 'A' : c; }
@@ -189,7 +197,7 @@ static File *add_file(const char *name, int sys, int dir)
     int k;
     if (s_nf >= MAXF) return 0;
     f = &s_f[s_nf++];
-    for (k = 0; name[k] && k < INV_PATH - 1; k++) f->name[k] = (char)up(name[k]);
+    for (k = 0; name[k] && k < INV_PATH - 1; k++) f->name[k] = name[k];   /* as written: a long name keeps its capitals */
     f->name[k] = 0;
     f->sys = sys; f->dir = dir;
     f->on = 1; f->take = 0; f->card = 0;
@@ -210,6 +218,7 @@ static void each(const InvItem *it, void *ctx)
         if (s_ndirs < MAXD) A->format(s_dirs[s_ndirs++], INV_PATH, "%s", path);
         return;
     }
+    if (len_of(path) >= TAPE_PATH) return;       /* too long a path for a tape's header */
     if (it->size > FILE_MAX) { s_big++; return; }
     f = add_file(path, 0, s_dir_at);
     if (f) { f->here = 1; f->size = it->size; }
@@ -364,7 +373,7 @@ static int inside(const File *f, int d)
     if (d < 0) return f->dir == d;
     if (f->dir < 0) return 0;
     dir = s_dirs[d];
-    for (k = 0; dir[k]; k++) if (up(dir[k]) != f->name[k]) return 0;
+    for (k = 0; dir[k]; k++) if (up(dir[k]) != up(f->name[k])) return 0;
     return f->name[k] == '/';
 }
 
@@ -479,7 +488,7 @@ static void tune(int sad)
     while (A->audio_queued() > 0) A->pump(0);
     {   /* the card's own loop still holds the last notes: let them out */
         u32 t0 = A->ms();
-        while (A->ms() - t0 < 1300) A->pump(0);
+        while (A->ms() - t0 < AUDIO_LOOP * 1000u / TAPE_RATE + 300) A->pump(0);
     }
     card_done();
 }
@@ -509,9 +518,9 @@ static int next_block(TapeTx *t)
     if (s_at >= s_nf) return 0;
     f = &s_f[s_at];
     if (s_stage < 2) {                           /* its name and size, twice */
-        for (k = 0; k < INV_PATH; k++) h[k] = 0;
-        for (k = 0; f->name[k] && k < INV_PATH - 1; k++) h[k] = (u8)f->name[k];
-        k = INV_PATH;
+        for (k = 0; k < TAPE_PATH; k++) h[k] = 0;
+        for (k = 0; f->name[k] && k < TAPE_PATH - 1; k++) h[k] = (u8)f->name[k];
+        k = TAPE_PATH;
         h[k] = (u8)f->size; h[k + 1] = (u8)(f->size >> 8); h[k + 2] = (u8)(f->size >> 16); h[k + 3] = (u8)(f->size >> 24);
         h[k + 4] = (u8)f->used; h[k + 5] = (u8)(f->used >> 8); h[k + 6] = (u8)(f->used >> 16); h[k + 7] = (u8)(f->used >> 24);
         h[k + 8] = f->pad; h[k + 9] = (u8)s_ord; h[k + 10] = (u8)s_count;
@@ -536,10 +545,10 @@ static int next_block(TapeTx *t)
     } else if (f->got < f->pieces) {             /* the part in use        */
         u32 off = (u32)f->got * TAPE_PIECE, n = sent_len(f);
         int len = n - off > TAPE_PIECE ? TAPE_PIECE : (int)(n - off);
-        tape_tx_block(t, TAPE_DATA, (s_ord << 8) | f->got, f->send + off, len, 100);
+        tape_tx_block(t, TAPE_DATA | (f->got >> 8) << 4, (s_ord << 8) | (f->got & 255), f->send + off, len, 100);
         f->got++;
     } else {                                     /* and its end, twice     */
-        tape_tx_block(t, TAPE_END, (s_ord << 8) | f->pieces, h, 0, 100);
+        tape_tx_block(t, TAPE_END, (s_ord << 8) | (f->pieces & 255), h, 0, 100);
         if (++s_stage == 4) { s_stage = 0; s_ord++; s_at++; }
     }
     return 1;
@@ -552,11 +561,12 @@ static int write_ready(void)
 {
     int i, n;
     s_disk_n = s_pack_n = 0;
-    s_count = 0; s_samples = 0; s_bytes = 0;
+    s_count = 0; s_samples = 0; s_bytes = 0; s_left = 0;
     for (i = 0; i < s_nf; i++) {
         File *f = &s_f[i];
         f->disk = f->send = 0; f->state = ST_NONE; f->got = 0;
-        if (!f->on || !f->here || !from_floppy(f, s_packing)) continue;
+        if (!f->on || !f->here) continue;
+        if (!from_floppy(f, s_packing)) { s_left++; continue; }
         if (s_crypt && !seal_file(f, s_count, s_save_id)) { f->send = 0; continue; }
         s_samples += block_samples(s_crypt ? HEAD_SEAL : HEAD_LEN, s_count ? 1000 : 8000) + block_samples(s_crypt ? HEAD_SEAL : HEAD_LEN, 100) + 2 * block_samples(0, 100);
         for (n = 0; n < f->pieces; n++) {
@@ -591,7 +601,7 @@ static void write_arm(void)
         A->crypt_key(s_pass, s_salt, 16, KEY_ROUNDS, s_key);
         s_have_key = 1;
     }
-    if (!write_ready()) { forget_key(); say("Nothing ticked that the floppy can give.", A_RED); return; }
+    if (!write_ready()) { forget_key(); say("Nothing ticked that the disk can give.", A_RED); return; }
     s_mode = M_ARMED;
     say("", 0);
 }
@@ -622,7 +632,7 @@ static void write_step(void)
         s_sent += (u32)A->audio_write(buf, n);
     }
     if (s_last == 1 && A->audio_queued() == 0) { s_last = 2; s_ended = now; }
-    else if (s_last == 2 && now - s_ended > 1200) {      /* the card's own loop has emptied too */
+    else if (s_last == 2 && now - s_ended > AUDIO_LOOP * 1000u / TAPE_RATE + 200) {   /* the card's own loop has emptied too */
         card_done();
         wire("saved", "files", (u32)s_count, s_bytes);
         s_mode = M_WROTE;
@@ -719,8 +729,8 @@ static void heard(void *ctx, int type, int seq, const u8 *d, int len)
             sealed = 1; alg = d[1];
             d = plain; len = HEAD_LEN;
         }
-        if ((len != HEAD_LEN && len != HEAD_OLD) || !d[0] || d[INV_PATH - 1]) return;
-        k = INV_PATH;
+        if ((len != HEAD_LEN && len != HEAD_OLD) || !d[0] || d[TAPE_PATH - 1]) return;
+        k = TAPE_PATH;
         size = (u32)d[k] | (u32)d[k + 1] << 8 | (u32)d[k + 2] << 16 | (u32)d[k + 3] << 24;
         used = (u32)d[k + 4] | (u32)d[k + 5] << 8 | (u32)d[k + 6] << 16 | (u32)d[k + 7] << 24;
         ord = d[k + 9]; count = d[k + 10];
@@ -765,8 +775,8 @@ static void heard(void *ctx, int type, int seq, const u8 *d, int len)
         }
         s_seen[ord] = 1 + i;
         s_cur = i; s_cur_ord = ord;
-    } else if (type == TAPE_DATA) {
-        int p = seq & 0xFF, want, k;
+    } else if ((type & 15) == TAPE_DATA) {
+        int p = (seq & 0xFF) | (type >> 4) << 8, want, k;
         u32 n;
         u8 *to;
         if (s_cur < 0 || (seq >> 8) != s_cur_ord) return;
@@ -900,7 +910,7 @@ static void read_end(int stopped)
         if (!stopped || s_rx.bad) song = 1;
     }
     else if (s_verifying) {
-        say(diff ? "The tape differs from the floppy." : "Checked: the tape matches the floppy.", diff ? A_RED : A_ON);
+        say(diff ? "The tape differs from the disk." : "Checked: the tape matches the disk.", diff ? A_RED : A_ON);
         song = diff != 0;
     } else {
         int fresh = 0;
@@ -946,7 +956,7 @@ static int dir_for(const char *dir)
     for (k = 0; dir[k] && k < INV_PATH - 1; k++) { above[k] = dir[k]; if (dir[k] == '/') cut = k; }
     if (cut >= 0) { above[cut] = 0; if (dir_for(above) < 0) return -1; }
     if (s_ndirs >= MAXD) return -1;
-    for (k = 0; dir[k] && k < INV_PATH - 1; k++) s_dirs[s_ndirs][k] = (char)up(dir[k]);
+    for (k = 0; dir[k] && k < INV_PATH - 1; k++) s_dirs[s_ndirs][k] = dir[k];
     s_dirs[s_ndirs][k] = 0;
     return s_ndirs++;
 }
@@ -1002,11 +1012,13 @@ static int ensure_auto(void)
  * and nothing that was there is touched.  Back to where each came from,
  * only what the floppy has not, or has differently; there one of the
  * system's records goes over the system's own. */
-static void put_back(void)
+static int s_over;                       /* asked: this many files on the disk would be replaced */
+static int put_back(int look)
 {
     static const char sig[] = "FLOPOS journal";
     static char why[80], done[80];
-    int i, k, back = 0, failed = 0;
+    char an[24];
+    int i, k, back = 0, failed = 0, over = 0;
     for (i = 0; i < s_nf && !failed; i++) {
         File *f = &s_f[i];
         char path[INV_PATH], dir[INV_PATH];
@@ -1016,12 +1028,13 @@ static void put_back(void)
         if (s_dest == -1) {
             if (f->state == ST_SAME) { f->take = 0; continue; }       /* it is there already */
             if (f->sys) {
+                if (look) { over++; continue; }
                 /* The journal has to be a journal: FLOPOS writes to wherever it is. */
                 if (same_word(f->name, "JOURNAL.TXT")) {
                     for (k = 0; sig[k] && f->tape[k] == (u8)sig[k]; k++) { }
                     if (sig[k]) { f->state = ST_BAD; f->take = 0; continue; }
                 }
-                if (!A->file_write(&f->f, f->tape)) { failed = 1; s_why = "The floppy would not take it."; break; }
+                if (!A->file_write(&f->f, f->tape)) { failed = 1; s_why = "The disk would not take it."; break; }
                 f->state = ST_BACK; f->take = 0; back++;
                 wire("put back", f->name, f->used, 0);
                 continue;
@@ -1031,7 +1044,10 @@ static void put_back(void)
             /* The read's own folder keeps the files' folders under it; a
              * chosen folder gets the files themselves. */
             const char *base, *rel = f->name;
-            if (s_dest == -2) {
+            if (s_dest == -2 && look && s_auto < 0) {    /* the day's folder, if it is there already */
+                if (!auto_name(an, sizeof an)) continue;
+                base = an;
+            } else if (s_dest == -2) {
                 if (!ensure_auto()) { failed = 1; A->format(why, sizeof why, "%s", A->inv_why()); s_why = why; break; }
                 base = s_dirs[s_auto];
             } else {
@@ -1039,9 +1055,10 @@ static void put_back(void)
                 for (k = 0; f->name[k]; k++) if (f->name[k] == '/') cut = k;
                 rel = f->name + cut + 1;
             }
-            if (len_of(base) + len_of(rel) + 2 > INV_PATH) { f->state = ST_BAD; f->take = 0; continue; }
+            if (len_of(base) + len_of(rel) + 2 > INV_PATH) { if (!look) { f->state = ST_BAD; f->take = 0; } continue; }
             A->format(path, INV_PATH, "%s%s%s", base, base[0] ? "/" : "", rel);
         }
+        if (look) { over += A->inv_stat(path, &it) != 0; continue; }
         for (k = 0; path[k] && !bad; k++) {      /* its folders first, from the top down */
             dir[k] = path[k];
             if (path[k + 1] != '/') continue;
@@ -1059,6 +1076,7 @@ static void put_back(void)
         back++;
         wire("put back", f->name, f->used, 0);
     }
+    if (look) return over;
     if (failed) say(s_why, A_RED);
     else if (!back) say("Nothing ticked that needs restoring.", A_CREAM);
     else {
@@ -1067,6 +1085,7 @@ static void put_back(void)
         else A->format(done, sizeof done, "Restored into /%s/.", s_dirs[s_dest == -2 ? s_auto : s_dest]);
         say(done, A_ON);
     }
+    return 0;
 }
 
 /* ---- how it is going, in a person's words ------------------------------------------
@@ -1157,7 +1176,8 @@ static int two(int x, int y, const char *key, const char *label, const char *a, 
 static void head(int y, const char *t)
 {
     int x = text(2, y, t, A_GOLD) + 1;
-    for (; x < W - 2; x++) A->win_put(x, y, A_FR_H, A_EMBER, A_PAPER, 0);
+    for (; x < W - 1; x++) A->win_put(x, y, A_FR_H, A_EMBER, A_PAPER, 0);
+    A->win_put(W - 1, y, A_FR_TEE_R, A_EMBER, A_PAPER, 0);   /* joined to the frame */
 }
 
 /* The places to restore into, as the list D opens: a folder of the
@@ -1196,6 +1216,7 @@ static void file_state(const File *f, int i, char *m, u32 cap, u8 *c)
         }
         return;
     }
+    if (s_mode == M_ARMED && f->on && f->here && !f->send) { A->format(m, cap, "%s", "LEFT OUT"); *c = A_RED; return; }
     A->format(m, cap, "%u bytes", f->size);
 }
 
@@ -1206,7 +1227,13 @@ static void draw(void)
     int px = 2 + CW + 1, pw = W - px - 8;
 
     A->win_open(W, H);
-    A->win_frame("maelcum", A_OLIVE);
+    A->win_frame(0, A_OLIVE);
+    {                                            /* the name in its frame's own colours, like the other programs */
+        static const char n[] = "maelcum";
+        A->win_text(2, 0, " ", A_GREY, A_PAPER);
+        for (i = 0; n[i]; i++) A->win_put(3 + i, 0, n[i], (u8)(A_NEON + (i * 2) % A_NEON_N), A_PAPER, 0);
+        A->win_text(3 + i, 0, " ", A_GREY, A_PAPER);
+    }
     shiny(2, 2, "Magnetic Rust: Riddim 'n' Vibrationz Engine", 0, 43);
 
     /* the settings: what is in force in green, what is not in grey */
@@ -1232,15 +1259,19 @@ static void draw(void)
     cassette(2, ROW_CAS, busy);
     y = ROW_CAS;
     if (s_mode == M_ARMED || s_mode == M_WRITE) {
-        text(px, y + 4, "Cassette Storage Legend (per tape side):", A_OLIVE);
+        if (s_left) {                            /* said where it cannot be missed */
+            A->format(m, sizeof m, "WARNING: %u file%s LEFT OUT, marked below: one backup holds 1 MB.", (u32)s_left, s_left == 1 ? "" : "s");
+            text(px, y + 4, m, A_RED);
+        } else text(px, y + 4, "Cassette Storage Legend (per tape side):", A_OLIVE);
         text(px, y + 5, "C30 = 15 min of data", A_OLIVE);
         text(px, y + 6, "C60 = 30 min of data", A_OLIVE);
         text(px, y + 7, "C90 = 45 min of data", A_OLIVE);
     }
     if (s_mode == M_ARMED) {
         u32 secs = s_samples / TAPE_RATE + 1;
-        A->format(m, sizeof m, "%u file%s, %u bytes: %u min %u s of tape.", (u32)s_count, s_count == 1 ? "" : "s", s_bytes, secs / 60, secs % 60);
-        text(px, y, m, A_CREAM);
+        A->format(m, sizeof m, "%u file%s, %u bytes: %u min %u s of tape.%s", (u32)s_count, s_count == 1 ? "" : "s", s_bytes, secs / 60, secs % 60,
+                  secs > 45 * 60 ? " TOO LONG for a C90 side." : "");
+        text(px, y, m, secs > 45 * 60 ? A_RED : A_CREAM);
         text(px, y + 1, "Plug a cable from the headphone socket", A_CREAM);
         text(px, y + 2, "(front) into the recorder's MIC socket.", A_CREAM);
         text(px, y + 3, "Set it recording, then press \1Enter\1.", A_CREAM);
@@ -1255,16 +1286,19 @@ static void draw(void)
         A->format(m, sizeof m, "file %u of %u    %u:%02u left", (u32)(s_ord + 1 > s_count ? s_count : s_ord + 1), (u32)s_count, left / 60, left % 60);
         text(px, y + 2, m, A_CREAM);
     } else if (s_mode == M_READ) {
-        int pc = read_percent();
+        int pc = read_percent(), bx, bw;
         u32 all = s_rx.good + s_rx.bad;
         text(px, y, s_verifying ? "Written. Stop, rewind, then press PLAY." : "Reading. Rewind, then press PLAY.", A_CREAM);
         if (s_set >= 0) A->format(m, sizeof m, "accuracy %u%%   %u file%s   %s speed", all ? s_rx.good * 100 / all : 100, (u32)s_set_n, s_set_n == 1 ? "" : "s", s_rx.fast ? "fast" : "normal");
         else A->format(m, sizeof m, "%s", s_line ? "Cable: EAR to line-in (left: note, arrow)" : "Cable: EAR to the microphone socket");
         text(px, y + 1, m, s_set >= 0 ? A_CREAM : A_GOLD);
-        bar(px, y + 3, pw, pc * pw / 100, A_RED);
+        bx = text(px, y + 3, "progress ", A_CREAM);  /* each bar says what it is, to its left */
+        bw = pw - (bx - px);
+        bar(bx, y + 3, bw, pc * bw / 100, A_RED);
         A->format(m, sizeof m, "%u%%", (u32)pc);
         text(px + pw + 2, y + 3, m, A_GOLD);
-        bar(px, y + 5, pw, (s_rx.loud * pw + 63) / 127, A_ON);
+        text(px, y + 5, "loudness ", A_CREAM);
+        bar(bx, y + 5, bw, (s_rx.loud * bw + 63) / 127, A_ON);
         if (s_rx.loud < 4) A->format(m, sizeof m, "%s", "silence");
         else if (s_rx.tone) A->format(m, sizeof m, "%s", "a tape's tones");
         else A->format(m, sizeof m, "sound, not a tape's (%u waves a second)", s_rx.pitch);
@@ -1280,7 +1314,7 @@ static void draw(void)
         }
         if (tape_list() && s_nrows) {
             text(px, y + 6, "Tick below what to restore. \1Enter\1", A_CREAM);
-            text(px, y + 7, "puts the ticked files on the floppy.", A_CREAM);
+            text(px, y + 7, "puts the ticked files on the disk.", A_CREAM);
         } else if (s_mode == M_RESULT && s_others) text(px, y + 7, "(The tape holds another save as well.)", A_OLIVE);
         else if (s_mode == M_PICK && s_big) { A->format(m, sizeof m, "(%u too long for a tape, left out.)", (u32)s_big); text(px, y + 7, m, A_OLIVE); }
     }
@@ -1316,14 +1350,17 @@ static void draw(void)
     if (s_cursor < s_top) s_top = s_cursor;
     if (s_cursor >= s_top + rows) s_top = s_cursor - rows + 1;
     for (i = 1; i < W - 1; i++) A->win_put(i, ROW_LIST - 1, A_FR_H, A_EMBER, A_PAPER, 0);
+    A->win_put(0, ROW_LIST - 1, A_FR_TEE_L, A_EMBER, A_PAPER, 0);
+    A->win_put(W - 1, ROW_LIST - 1, A_FR_TEE_R, A_EMBER, A_PAPER, 0);
     if (no_list()) A->format(m, sizeof m, "%s", " Files ");
     else if (tape_list()) A->format(m, sizeof m, "%s", s_mode == M_READ ? " On the cassette: coming in " : " On the cassette: tick what to restore ");
-    else if (s_view == -1) A->format(m, sizeof m, "%s", " On the floppy: FLOPOS's own records ");
-    else A->format(m, sizeof m, " On the floppy: /%s%s ", s_dirs[s_view], s_view ? "/" : "");
+    else if (s_view == -1) A->format(m, sizeof m, "%s", " On the disk: FLOPOS's own records ");
+    else A->format(m, sizeof m, " On the %s: /%s%s ", disk_now(), s_dirs[s_view], s_view ? "/" : "");
     text(2, ROW_LIST - 1, m, A_GOLD);
     if (no_list()) {
-        text(2, ROW_LIST, "\1W\1 shows the files on the floppy, to tick and write to a tape.", A_GREY);
+        text(2, ROW_LIST, "\1W\1 shows the files on the disk, to tick and write to a tape.", A_GREY);
         text(2, ROW_LIST + 1, "\1R\1 shows the cassette's files as it plays, to tick and restore.", A_GREY);
+        two(2, ROW_LIST + 2, "M", "Disk", "FDD", "HDD", A->disk_hard() != s_drv);
     }
     else if (!s_nrows) text(2, ROW_LIST, tape_list() ? (s_mode == M_READ ? "Nothing heard yet." : "Nothing came from the tape.") : "Nothing here yet.", A_GREY);
     for (i = 0; i < rows && s_top + i < s_nrows; i++) {
@@ -1356,6 +1393,12 @@ static void draw(void)
         }
     }
 
+    if (s_over) {                                /* before files are replaced */
+        for (i = 0; i < 4; i++) A->win_band(ROW_LIST + 1 + i, 8, W - 9, A_EMBER);
+        A->format(m, sizeof m, "WARNING: %u file%s on the disk will be replaced.", (u32)s_over, s_over == 1 ? "" : "s");
+        A->win_text(10, ROW_LIST + 2, m, A_CREAM, A_EMBER);
+        A->win_text(10, ROW_LIST + 3, "\1Y\1 replace   any other key: leave them", A_CREAM, A_EMBER);
+    }
     /* a list, open over the settings: the jobs, the ciphers, or where to restore */
     if (s_menu) {
         int n = s_menu == 1 ? 2 : s_menu == 2 ? 3 : dest_count();
@@ -1424,7 +1467,17 @@ static void busy_note(const char *t)
     A->pump(1);
 }
 
+static int ask_text(const char *prompt, char *buf, int cap, int hidden);
 static int ask_line(const char *prompt, char *buf, int cap, int hidden)
+{
+    int r;
+    A->keys_text(1);
+    r = ask_text(prompt, buf, cap, hidden);
+    A->keys_text(0);
+    return r;
+}
+
+static int ask_text(const char *prompt, char *buf, int cap, int hidden)
 {
     int n = 0, key, mods, i, x;
     u32 drawn = 0;
@@ -1572,16 +1625,17 @@ int app_main(const Api *api, int argc, char **argv)
                 "maelcum            the backup screen",
                 "maelcum save       ready to write your files to a tape",
                 "maelcum load       listen to a tape, to restore from it",
-                "maelcum save NAME  only the file called NAME",
+                "maelcum save NAME  only files called NAME, in any folder",
+                "                   (or FOLDER/NAME for just that one)",
             };
             A->colour(A_CREAM);
-            for (i = 0; i < 4; i++) { A->print(help[i]); A->newline(); }
+            for (i = 0; i < 5; i++) { A->print(help[i]); A->newline(); }
             return 0;
         }
     }
     find_files();
     if (!s_nf) {
-        A->colour(A_CREAM); A->print("None of your files are on this floppy."); A->newline();
+        A->colour(A_CREAM); A->print("None of your files are on this disk."); A->newline();
         return 0;
     }
     if (argc > 2) {                              /* names: only those, which is Pick & Mix */
@@ -1600,6 +1654,7 @@ int app_main(const Api *api, int argc, char **argv)
     build_rows();
     if (start == 1) write_arm();
     if (start == 2) read_go(0);
+    if (start) build_rows();                     /* the list as the mode it is now in shows it */
 
     for (;;) {
         u32 now = A->ms();
@@ -1611,6 +1666,11 @@ int app_main(const Api *api, int argc, char **argv)
         drawn = 0;
         if (key >= 'a' && key <= 'z') key = key - 'a' + 'A';
 
+        if (s_over) {                            /* asked: replace them? */
+            s_over = 0;
+            if (key == 'Y') put_back(0); else say("Nothing restored.", A_CREAM);
+            continue;
+        }
         if (s_menu) {                            /* a list is open */
             int n = s_menu == 1 ? 2 : s_menu == 2 ? 3 : dest_count();
             if (key == K_UP) s_pick = (s_pick + n - 1) % n;
@@ -1657,7 +1717,15 @@ int app_main(const Api *api, int argc, char **argv)
         else if (key == 'W' && s_mode == M_PICK) write_arm();
         else if (key == 'W') { s_mode = M_PICK; say("", 0); view(0, 0); }
         else if (key == 'R') { s_mode = M_IDLE; say("", 0); read_go(0); }
-        else if (key == K_ENTER && tape_list()) put_back();
+        else if (key == 'M' && no_list()) {      /* the other disk, looked at afresh; its own folders, no tape yet */
+            s_drv = !s_drv;
+            if (A->inv_drive(s_drv | 2) < 0) { s_drv = !s_drv; (void)A->inv_drive(s_drv); say("The other disk does not answer.", A_RED); }
+            else { s_done = 0; s_dest = -2; s_auto = -1; say("", 0); find_files(); build_rows(); }
+        }
+        else if (key == K_ENTER && tape_list()) {
+            if (s_drv && A->inv_drive(3) < 0) say("The other disk does not answer.", A_RED);   /* a floppy there: read afresh before writing */
+            else if (!(s_over = put_back(1))) put_back(0);
+        }
         else if (no_list() && key != 'G' && key != 'J' && key != 'K' && key != 'E' && key != 'C' && key != 'F' &&
                  key != 'V' && key != K_TAB && key != 'D') { }
         else if (tape_list() && (key == K_LEFT || key == K_RIGHT || key == K_BKSP)) { }

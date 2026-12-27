@@ -80,10 +80,41 @@ typedef struct { u8 key[32], iv[12], mac[20]; u32 seq; } Dir;
 #define S12_CBC256     0xC014
 #define GROUP_HYBRID 0x11ec              /* X25519MLKEM768                  */
 
-static u32 s_suite, s_group;
+/* What belongs to one connection once its handshake is over: the open
+ * one's here under the names used all through this file, and the same
+ * again for one set aside (tls_swap, at the end). */
+typedef struct Ticket Ticket;
+typedef struct {
+    u32 suite, group, part;              /* part: its port, and whether it carries cookies */
+    int v12, ems, p256;                  /* TLS 1.2; its extended master secret; P-256 */
+    int up, checked;                     /* open; this connection: proved   */
+    int resumed, fresh;                  /* a ticket was taken; a full proof, tickets not yet kept */
+    Dir rd, wr;
+    u8  rd_sec[32], wr_sec[32];          /* 1.3 application secrets, for KeyUpdate */
+    u8  res[32];                         /* resumption_master_secret        */
+    char host[64];                       /* this connection's site          */
+    Ticket *tk;                          /* the ticket shown, if one was    */
+} Sess;
+static Sess s_c;
+#define s_suite   s_c.suite
+#define s_group   s_c.group
+#define s_part    s_c.part
+#define s_v12     s_c.v12
+#define s_ems     s_c.ems
+#define s_p256    s_c.p256
+#define s_up      s_c.up
+#define s_checked s_c.checked
+#define s_resumed s_c.resumed
+#define s_fresh   s_c.fresh
+#define s_rd      s_c.rd
+#define s_wr      s_c.wr
+#define s_rd_sec  s_c.rd_sec
+#define s_wr_sec  s_c.wr_sec
+#define s_res     s_c.res
+#define s_host    s_c.host
+#define s_tk      s_c.tk
 static int s_offer_pq = 1;               /* offer the hybrid at all        */
 static int s_pq_broke;                   /* it was chosen, and then failed  */
-static int s_v12, s_ems, s_p256;         /* TLS 1.2; its extended master secret; P-256 */
 /* When a TLS 1.3 server wants a curve we sent no share for (P-256 or
  * P-384), it says so in a HelloRetryRequest and we say hello again with
  * that share alone, and its cookie if it gave one (RFC 8446, 4.1.4). */
@@ -99,7 +130,6 @@ static int ec_bytes(u32 g) { return g == GROUP_P384 ? 48 : 32; }
 static u8  s_srv_random[32];
 static u8  s_sid[32];                    /* our session id: 1.3 echoes it  */
 static u32 s_hrr_suite;                  /* the suite a retry request named */
-static u8  s_rd_sec[32], s_wr_sec[32];   /* 1.3 application secrets, for KeyUpdate */
 static u8  s_hdr[4];                     /* a handshake header split across records */
 static int s_hdr_n, s_hs_skip;
 
@@ -128,25 +158,36 @@ static u8 *s_plain;                      /* one record, decrypted           */
 static u8 *s_hsbuf;                      /* handshake messages, gathered    */
 static int s_hsbuf_len;
 static int s_plain_len, s_plain_pos;     /* application data not yet read   */
-static Dir s_rd, s_wr;
 static Sha256 s_transcript;
-static int s_up, s_eof;
+static int s_eof;
 static char s_why[128];
 
 static int  s_check = 1;                 /* make the server prove itself   */
 static int  s_untrusted;                 /* the last failure was about that */
-static int  s_checked;                   /* this connection: proved        */
 static u8  *s_certmsg;                   /* its Certificate message, kept  */
 static void (*s_note)(const char *);
+/* The answer about its certificate that the server sent along (OCSP
+ * stapling, RFC 6066 8 and RFC 9846 4.4.2.1), where it lies in s_certmsg:
+ * in TLS 1.3 it came there, in 1.2 it is copied in behind the
+ * certificates.  One bigger than STAPLE_MAX counts as none: the biggest
+ * of nine real ones looked at was 2 KB. */
+#define STAPLE_MAX 6144
+static const u8 *s_staple;
+static int  s_staple_len, s_certmsg_len;
+static int  s_final;                     /* the failure: a withdrawn certificate */
+static u32  s_done_at, s_ntk;            /* when the handshake ended; tickets seen since */
 
 void tls_check(int on)       { s_check = on; }
 int  tls_checking(void)      { return s_check; }
 int  tls_untrusted(void)     { return s_untrusted; }
+int  tls_final(void)         { return WITHDRAWN_FINAL && s_untrusted && s_final; }
+int  tls_staple(const u8 **p) { *p = s_staple; return s_checked ? s_staple_len : 0; }
 int  tls_checked(void)       { return s_checked; }
 const char *tls_who(void)    { return s_checked ? x509_who() : ""; }
 void tls_set_note(void (*fn)(const char *)) { s_note = fn; }
 
 const char *tls_why(void) { return s_why; }
+int tls_version(void) { return s_v12 ? 12 : 13; }
 int tls_post_quantum(void) { return s_group == GROUP_HYBRID; }
 const char *tls_kex(void)
 {
@@ -188,7 +229,7 @@ static int same(const u8 *a, const u8 *b, int n)
 static void expand_label(const u8 secret[32], const char *label,
                          const u8 *ctx, int clen, u8 *out, int olen)
 {
-    u8 info[2 + 1 + 6 + 32 + 1 + 32];
+    u8 info[2 + 1 + 6 + 32 + 1 + 255];     /* a label to 32, a context to 255 (a ticket's nonce) */
     int n = 0, i, ll = 0;
 
     while (label[ll]) ll++;
@@ -230,8 +271,10 @@ static void nonce_for(const Dir *d, u8 nonce[12])
 
 /* ---- records ------------------------------------------------------------ */
 /* Fifteen seconds of silence is a server that is not going to answer.
- * Esc gives up sooner: a handshake waiting on a server that never replies
- * should never be something to sit and watch. */
+ * Esc gives up at once (net_stop_asked, conn.c), whether the server is
+ * silent or its bytes are already here: a handshake should never be
+ * something to sit and watch.  What stopped is not gone on with: a
+ * record may have been left half read. */
 static int s_cancelled;
 
 static int read_exact(u8 *buf, int n)
@@ -239,11 +282,11 @@ static int read_exact(u8 *buf, int n)
     int got = 0, r;
     u32 until = ms_now() + 15000;
     while (got < n) {
+        if (net_stop_asked()) { s_cancelled = 1; s_up = 0; return -1; }
         r = tcp_read(buf + got, n - got, 200);
         if (r == 0) return 0;
         if (r == -2) return -1;
         if (r > 0) { got += r; until = ms_now() + 15000; continue; }
-        if (ui_key() == UK_ESC) { s_cancelled = 1; return -1; }
         if ((s32)(ms_now() - until) >= 0) return -1;
     }
     return n;
@@ -458,11 +501,141 @@ static void alert(int d)
     why(alert_name(d));
 }
 
+/* ---- going back to a site (RFC 8446 2.2, 4.2.11, 4.6.1) -----------------
+ * After a handshake in which the server proved itself in full, a TLS 1.3
+ * server hands over tickets.  The next connection to the same site shows
+ * one, and the server, recognising it, skips its certificates and its
+ * signature: the slow sums here.  A fresh key exchange is made all the
+ * same (psk_dhe_ke, never psk_ke), so a recording stays private if the
+ * ticket's secret is ever learned; nothing is sent ahead of the handshake
+ * (no early data).  Kept in memory only, gone at restart.  Each site --
+ * its name, port, and whether the request carries cookies, so a request
+ * without them cannot be tied to one with them -- keeps two tickets at
+ * most, each used once and then forgotten, for as long as the server said
+ * and never past a day.  Sixteen sites; the one longest unused goes.  A
+ * connection let through without the proof ("go there anyway") neither
+ * shows a ticket nor keeps one.  A server that does not take the ticket
+ * gets the full handshake, with every check, on the same connection. */
+#pragma GCC push_options
+#pragma GCC optimize("Os")       /* once a connection: size, not speed */
+#define TK_LEN   1024
+#define TK_SITES 16
+struct Ticket { u32 got, life, add; u16 len; u8 psk[32], id[TK_LEN]; };
+typedef struct { char host[64]; u32 part, used; u8 shown[X509_SHOWN]; Ticket t[2]; } Site;
+static Site   *s_sites;
+static u32     s_used;
+
+int tls_resumed(void) { return s_resumed; }
+
+static u32 get32(const u8 *p) { return (get16(p) << 16) | get16(p + 2); }
+
+static Site *site_for(int make)
+{
+    Site *s, *old = 0;
+    int i;
+    if (!s_host[0] || !s_sites) return 0;
+    for (i = 0; i < TK_SITES; i++) {
+        s = &s_sites[i];
+        if (s->part == s_part && same((const u8 *)s->host, (const u8 *)s_host, 64)) goto found;
+        if (!old || s->used < old->used) old = s;
+    }
+    if (!make) return 0;
+    s = old;
+    memset8(s, 0, sizeof *s);
+    memcpy8(s->host, s_host, 64);
+    s->part = s_part;
+found:
+    s->used = ++s_used;
+    return s;
+}
+
+/* A NewSessionTicket, whole in one record (one split across two is let
+ * go): its lifetime, age offset, nonce, the ticket, extensions unread. */
+static __attribute__((noinline)) void keep_ticket(const u8 *b, int len)
+{
+    Site *s;
+    Ticket *t;
+    u32 life;
+    int nl, tl, p;
+    if (len < 9) return;
+    nl = b[8];
+    p = 9 + nl;
+    if (p + 2 > len) return;
+    tl = (int)get16(b + p);
+    p += 2;
+    life = get32(b);
+    if (!life || tl < 1 || tl > TK_LEN || p + tl > len || !(s = site_for(1))) return;
+    if (s_fresh) {                       /* a new proof: older tickets go */
+        memset8(s->t, 0, sizeof s->t);
+        x509_shown(s->shown, 0);
+        s_fresh = 0;
+    }
+    t = &s->t[0];
+    if (t->len && (!s->t[1].len || s->t[1].got < t->got)) t = &s->t[1];
+    t->got = ms_now();
+    t->life = (life > 86400 ? 86400 : life) * 1000;
+    t->add = get32(b + 4);
+    t->len = (u16)tl;
+    memcpy8(t->id, b + p, (usize)tl);
+    expand_label(s_res, "resumption", b + 9, nl, t->psk, 32);
+}
+
+static __attribute__((noinline)) int hello_ticket(u8 *m, int n)
+{
+    static const u8 modes[6] = { 0, 0x2d, 0, 2, 1, 1 };
+    int tl;
+    u32 age;
+    memcpy8(m + n, modes, 6); n += 6;
+    if (!s_tk) return n;                 /* no ticket yet: the modes alone, or some servers never give one */
+    tl = s_tk->len;
+    age = ms_now() - s_tk->got + s_tk->add;
+    put16(m + n, 0x0029); put16(m + n + 2, (u32)(tl + 2 + 4 + 2 + 2 + 33));
+    put16(m + n + 4, (u32)(tl + 6)); put16(m + n + 6, (u32)tl); n += 8;
+    memcpy8(m + n, s_tk->id, (usize)tl); n += tl;
+    put16(m + n, age >> 16); put16(m + n + 2, age);
+    return n + 4 + 35;
+}
+
+/* A TLS 1.3 ServerHello's pre_shared_key extension (x, whole): it took
+ * the ticket shown, the first and only one (its number, 0).  0 if it
+ * took one never shown. */
+static __attribute__((noinline)) int took_ticket(const u8 *x)
+{
+    if (!s_tk || get16(x + 2) != 2 || get16(x + 4)) { why("it took a ticket we did not show"); return 0; }
+    return s_resumed = 1;
+}
+
+/* After our Finished: the secret the tickets' own are made from. */
+static __attribute__((noinline)) void ticket_secret(const u8 *fin, const u8 master[32])
+{
+    sha256_update(&s_transcript, fin, 36);
+    derive(master, "res master", s_res);
+}
+
+/* The pre_shared_key extension's binder, last in the hello (m, n bytes,
+ * lengths all filled in): an HMAC, keyed from the ticket's secret, over
+ * the transcript so far and the hello up to the binders. */
+static __attribute__((noinline)) void bind_hello(u8 *m, int n)
+{
+    u8 early[32], bk[32], fk[32], h[32];
+    Sha256 c = s_transcript;
+    sha256_update(&c, m + 5, (u32)(n - 35 - 5));
+    sha256_final(&c, h);
+    hkdf_extract(0, 0, s_tk->psk, 32, early);
+    sha256(0, 0, fk);
+    expand_label(early, "res binder", fk, 32, bk, 32);
+    expand_label(bk, "finished", 0, 0, fk, 32);
+    put16(m + n - 35, 33);
+    m[n - 33] = 32;
+    hmac_sha256(fk, 32, h, 32, m + n - 32);
+}
+#pragma GCC pop_options
+
 /* ---- the handshake ------------------------------------------------------ */
 static int client_hello(const char *host, const u8 random[32], const u8 session[32],
                         const u8 pub[32], const u8 *mlkem_ek)
 {
-    static u8 m[2048];
+    static u8 m[2048 + 48 + TK_LEN];      /* and a ticket                   */
     int n, hl = 0, i, ext_at, sni_len;
 
     while (host[hl]) hl++;
@@ -534,6 +707,14 @@ static int client_hello(const char *host, const u8 random[32], const u8 session[
     put16(m + n, 0x0017); n += 2; put16(m + n, 0); n += 2;
     put16(m + n, 0xff01); n += 2; put16(m + n, 1); n += 2; m[n++] = 0;
 
+    /* status_request: "send along your authority's own answer on whether
+     * your certificate still stands, if you keep one" (OCSP stapling, RFC
+     * 6066 8).  Only when the proof is wanted at all. */
+    if (s_check) {
+        put16(m + n, 0x0005); n += 2; put16(m + n, 5); n += 2;
+        m[n++] = 1; put16(m + n, 0); n += 2; put16(m + n, 0); n += 2;
+    }
+
     /* signature_algorithms: what the server may sign with, which is what
      * this machine can check -- ECDSA on P-256 and P-384, RSA-PSS for the
      * handshake, and RSA PKCS#1 for the certificates above it. */
@@ -572,12 +753,20 @@ static int client_hello(const char *host, const u8 random[32], const u8 session[
         for (i = 0; i < 32; i++) m[n++] = pub[i];
     }
 
+    /* psk_key_exchange_modes, psk_dhe_ke alone, on every checked hello
+     * (a server gives tickets only to a client that says how it would use
+     * them, RFC 8446 4.2.9); then, with a ticket, last of all as it must
+     * be, pre_shared_key -- the ticket, its age as the server will reckon
+     * it, and room for the binder. */
+    if (s_check) n = hello_ticket(m, n);
+
     put16(m + ext_at, (u32)(n - ext_at - 2));
 
     m[5] = 1;                            /* ClientHello                    */
     m[6] = (u8)((n - 9) >> 16); m[7] = (u8)((n - 9) >> 8); m[8] = (u8)(n - 9);
     m[0] = CT_HANDSHAKE; m[1] = 3; m[2] = 1;
     put16(m + 3, (u32)(n - 5));
+    if (s_tk) bind_hello(m, n);
 
     sha256_update(&s_transcript, m + 5, (u32)(n - 5));
     return tcp_write(m, n) == n;
@@ -588,7 +777,7 @@ static u8 s_mlkem_ct[MLKEM_CT], s_mlkem_ek[MLKEM_EK], s_mlkem_dk[MLKEM_DK];
 
 static int server_hello(const u8 *b, int len, u8 server_pub[32])
 {
-    int p, end, sid, got_ver = 0, got_key = 0;
+    int p, end, sid, got_ver = 0, got_key = 0, psk = 0;
 
     if (len < 38) { why("its hello was too short"); return 0; }
     if (same(b + 2, s_hrr, 32)) { why("it asked twice for another key exchange"); return 0; }
@@ -614,6 +803,7 @@ static int server_hello(const u8 *b, int len, u8 server_pub[32])
         if (p + 4 + (int)elen > end) break;
         if (type == 0x002b && elen == 2 && get16(e) == 0x0304) got_ver = 1;
         if (type == 0x0017 && elen == 0) s_ems = 1;
+        if (type == 0x0029) psk = p;
         if (type == 0x0033 && !s_retry_group && elen == 36 && get16(e) == GROUP_X25519 && get16(e + 2) == 32) {
             int i;
             for (i = 0; i < 32; i++) server_pub[i] = e[4 + i];
@@ -667,7 +857,7 @@ static int server_hello(const u8 *b, int len, u8 server_pub[32])
         return 0;
     }
     if (!got_key) { why("it sent no key share"); return 0; }
-    return 1;
+    return !psk || took_ticket(b + psk);
 }
 
 /* Take one whole handshake message off the front of s_hsbuf, if there is
@@ -694,6 +884,18 @@ static void drop_message(int len)
     s_hsbuf_len -= n;
 }
 
+/* A CertificateStatus (RFC 6066 8): kind 1, an OCSP answer, after its
+ * length in three bytes.  Noted where it lies, for revoke.c to judge. */
+static void take_staple(const u8 *b, int len)
+{
+    int l;
+    if (len < 4 || b[0] != 1) return;
+    l = (int)get24(b + 1);
+    if (l < 1 || 4 + l > len || l > STAPLE_MAX) return;
+    s_staple = b + 4;
+    s_staple_len = l;
+}
+
 /* The server's certificates: copied out of the handshake buffer (which
  * moves on), split into the chain, and checked for host. */
 static int check_certs(const char *host, const u8 *body, int len)
@@ -702,10 +904,12 @@ static int check_certs(const char *host, const u8 *body, int len)
     int lens[8], n = 0, at, end;
     char reason[120];
 
+    s_staple_len = 0;
     if (!s_certmsg) s_certmsg = (u8 *)halloc(HS_MAX);
     if (!s_certmsg || len > HS_MAX) { why("its certificates were too big for us"); return 0; }
     memcpy8(s_certmsg, body, (usize)len);
     body = s_certmsg;
+    s_certmsg_len = len;
 
     if (len < 4) goto bad;
     at = s_v12 ? 0 : 1 + body[0];                /* 1.3: request context */
@@ -722,12 +926,21 @@ static int check_certs(const char *host, const u8 *body, int len)
         certs[n] = body + at;
         lens[n++] = cl;
         at += cl;
-        if (!s_v12) at += 2 + (int)get16(body + at);   /* 1.3: its extensions */
+        if (!s_v12) {                                  /* 1.3: its extensions */
+            int xe = at + 2 + (int)get16(body + at), x = at + 2;
+            /* The site's own certificate's: a stapled answer is one of them. */
+            for (; n == 1 && xe <= end && x + 4 <= xe; x += 4 + (int)get16(body + x + 2))
+                if (get16(body + x) == 5 && x + 4 + (int)get16(body + x + 2) <= xe)
+                    take_staple(body + x + 4, (int)get16(body + x + 2));
+            at = xe;
+        }
     }
     if (s_note) s_note("checking who it is...");
     if (!x509_check(certs, lens, n, host, reason, (int)sizeof reason)) {
+        s_final = x509_final();
         why(reason);
-        serial_printf("[tls] %s could not prove who it is: %s\n", host, reason);
+        if (!net_stop_asked())           /* an Esc on the way is no failed proof */
+            serial_printf("[tls] %s could not prove who it is: %s\n", host, reason);
         return 0;
     }
     return 1;
@@ -878,7 +1091,13 @@ static int tls12_rest(const char *host, const u8 cli_random[32], const u8 secret
             asked_cert = s_asked_cert = 1;   /* we have none: an empty one, then */
         } else if (mt == HS_HELLO_DONE) {
             done = 1;
-        } else if (mt != HS_CERT_STATUS) {
+        } else if (mt == HS_CERT_STATUS) {
+            /* A stapled answer: kept behind the certificates, if there is room. */
+            if (have_cert && !ske && ml > 0 && s_certmsg_len + ml <= HS_MAX) {
+                memcpy8(s_certmsg + s_certmsg_len, body, (usize)ml);
+                take_staple(s_certmsg + s_certmsg_len, ml);
+            }
+        } else {
             why("it sent a handshake message out of turn");
             return 0;
         }
@@ -1037,7 +1256,41 @@ static int hello_again(const char *host, const u8 random[32], const u8 session[3
     return 1;
 }
 
-int tls_connect(const char *host)
+static int handshake(const char *host);
+
+/* Esc on the way (conn.c): whatever the handshake made of it -- a sum
+ * given up halfway reads as a proof that failed -- it was stopped, not
+ * refused, and nothing of it is kept. */
+#pragma GCC push_options
+#pragma GCC optimize("Os")
+int tls_connect(const char *host, u32 part)
+{
+    int ok, i;
+    Site *s = 0;
+    memset8(s_host, 0, sizeof s_host);
+    for (i = 0; host[i] && i < 64; i++) s_host[i] = host[i];
+    if (i == 64) s_host[0] = 0;          /* a name that long: nothing kept */
+    s_part = part;
+    s_tk = 0;
+    s_resumed = s_fresh = 0;
+    if (s_check && (s = site_for(0)))    /* one not yet run out, if there is one */
+        for (i = 0; i < 2 && !s_tk; i++)
+            if (s->t[i].len && ms_now() - s->t[i].got < s->t[i].life) s_tk = &s->t[i];
+    ok = handshake(host);
+    if (s_tk) {
+        if (ok && s_resumed) x509_shown(s->shown, 1);
+        s_tk->len = 0;                   /* shown once: never again */
+    }
+    s_fresh = ok && !s_resumed;
+    if (net_stop_asked()) {
+        ok = s_up = s_untrusted = s_checked = s_pq_broke = s_exp_ok = s_fresh = 0;
+        why("stopped");
+    }
+    return ok;
+}
+#pragma GCC pop_options
+
+static int handshake(const char *host)
 {
     u8 secret[32], pub[32], random[32], session[32], server_pub[32];
     u8 shared[64], early[32], derived[32], hs_secret[32], master[32];
@@ -1049,6 +1302,9 @@ int tls_connect(const char *host)
 
     s_up = 0;
     s_untrusted = 0;
+    s_final = 0;
+    s_staple_len = 0;
+    s_ntk = 0;
     s_checked = 0;
     s_exp_ok = 0;
     s_eof = 0;
@@ -1061,6 +1317,7 @@ int tls_connect(const char *host)
         s_rec = (u8 *)halloc(REC_MAX + 64);
         s_plain = (u8 *)halloc(REC_MAX + 64);
         s_hsbuf = (u8 *)halloc(HS_MAX);
+        s_sites = (Site *)halloc(TK_SITES * sizeof(Site));
     }
 
     rand_bytes(secret, 32);
@@ -1068,12 +1325,14 @@ int tls_connect(const char *host)
     rand_bytes(session, 32);
     for (i = 0; i < 32; i++) s_sid[i] = session[i];
     x25519_public(pub, secret);
+    if (net_stop_asked()) return 0;      /* Esc: nothing is sent */
     {
         u8 d[32], z[32];
         rand_bytes(d, 32);
         rand_bytes(z, 32);
         mlkem_keygen(d, z, s_mlkem_ek, s_mlkem_dk);
     }
+    if (net_stop_asked()) return 0;
     s_cancelled = 0;
     s_group = 0;
     s_pq_broke = 0;
@@ -1147,7 +1406,7 @@ int tls_connect(const char *host)
     }
     for (i = 0; i < 32; i++) zero[i] = 0;
     sha256(0, 0, h_empty);
-    hkdf_extract(0, 0, zero, 32, early);
+    hkdf_extract(0, 0, s_resumed ? s_tk->psk : zero, 32, early);
     expand_label(early, "derived", h_empty, 32, derived, 32);
     hkdf_extract(derived, 32, shared, s_group == GROUP_HYBRID ? 64 : s_group == GROUP_P384 ? 48 : 32, hs_secret);
     derive(hs_secret, "c hs traffic", cli_hs);
@@ -1165,7 +1424,7 @@ int tls_connect(const char *host)
             continue;
         }
         if (mt == HS_FINISHED && stage == 3) {
-            if (s_check && (!have_cert || !proved)) {
+            if (s_check && !s_resumed && (!have_cert || !proved)) {
                 why("it never proved who it is");
                 s_untrusted = 1;
                 return 0;
@@ -1209,7 +1468,7 @@ int tls_connect(const char *host)
             drop_message(ml);
         } else if (mt == HS_ENC_EXT && stage == 0) {
             drop_message(ml);
-            stage = 1;
+            stage = s_resumed ? 3 : 1;   /* from a ticket: its Finished next */
         } else {
             why("it sent a handshake message out of turn");
             return 0;
@@ -1244,17 +1503,19 @@ int tls_connect(const char *host)
     fin[0] = HS_FINISHED; fin[1] = 0; fin[2] = 0; fin[3] = 32;
     hmac_sha256(fkey, 32, h, 32, fin + 4);
     if (!send_record(CT_HANDSHAKE, fin, 36)) { why("could not send our Finished"); return 0; }
+    ticket_secret(fin, master);          /* for the tickets it may send */
 
     set_keys(&s_rd, srv_ap);
     set_keys(&s_wr, cli_ap);
     for (i = 0; i < 32; i++) { s_rd_sec[i] = srv_ap[i]; s_wr_sec[i] = cli_ap[i]; }
     s_up = 1;
     s_checked = s_check;
+    s_done_at = ms_now();
     return 1;
 }
 
 /* After the handshake a TLS 1.3 server sends two kinds of handshake
- * message: tickets, which are not wanted and are skipped, and KeyUpdate,
+ * message: tickets, kept if the server proved itself, and KeyUpdate,
  * which moves its sending key on to the next -- and, if it asks, ours too
  * (RFC 8446 4.6.3).  Messages may be split across records. */
 static void next_secret(Dir *d, u8 sec[32])
@@ -1280,7 +1541,12 @@ static int after_handshake(int plen)
         if (s_hdr_n < 4) break;
         s_hdr_n = 0;
         ml = (int)get24(s_hdr + 1);
-        if (s_hdr[0] != HS_KEY_UPDATE) { s_hs_skip = ml; continue; }
+        if (s_hdr[0] != HS_KEY_UPDATE) {
+            if (s_hdr[0] == HS_NEW_TICKET) s_ntk++;
+            if (s_hdr[0] == HS_NEW_TICKET && s_checked && ml <= plen - at) keep_ticket(s_plain + at, ml);
+            s_hs_skip = ml;
+            continue;
+        }
         /* One byte, the last in its record: the key changes after it. */
         if (ml != 1 || at + 1 != plen || s_plain[at] > 1) return 0;
         next_secret(&s_rd, s_rd_sec);
@@ -1353,6 +1619,60 @@ int tls_read(u8 *buf, int max, int wait_ms)
     }
 }
 
+/* ---- while an authority is asked (revoke.c) --------------------------------
+ * Before the kernel asks over the network whether the certificate just
+ * proved still stands, this connection has to fall silent, since the
+ * asking takes its place for a moment (tcp_park).  What a TLS 1.3 server
+ * sends after its Finished -- its tickets -- is taken here: for wait_ms at
+ * most, counted from the handshake's end, and less once a ticket has come
+ * and nothing follows it.  A record of the app's own (a server that speaks
+ * first) is left where tls_read finds it.  1 if nothing is half read. */
+#pragma GCC push_options
+#pragma GCC optimize("Os")
+int tls_settle(int wait_ms)
+{
+    u8 type;
+    int len, plen, ct;
+    u32 n0 = s_ntk;
+    while (s_up && !s_v12 && !s_eof && s_plain_pos == s_plain_len && !net_stop_asked()) {
+        s32 left = (s32)(s_done_at + (u32)wait_ms - ms_now());
+        int got = s_ntk != n0 || left <= 0;
+        if (!tcp_pending(got ? 0 : left > 20 ? 20 : left)) {
+            if (got) break;
+            continue;
+        }
+        if (!read_record(&type, &len) || type != CT_APPDATA || !(ct = open_record(len, &plen))) { s_up = 0; break; }
+        if (ct == CT_APPDATA) { s_plain_len = plen; s_plain_pos = 0; }
+        else if (ct != CT_HANDSHAKE || !after_handshake(plen)) { s_up = 0; break; }
+    }
+    return s_up && !s_eof && !s_hdr_n && !s_hs_skip;
+}
+
+/* The proof was given and then taken back (revoke.c): the certificate was
+ * withdrawn, or nobody would say.  The connection ends as one that could
+ * not prove itself, and nothing of it is kept -- its tickets least of
+ * all, which would let it back in unasked.  final: its certificate was
+ * withdrawn.  An Esc on the way is no failed proof. */
+void tls_refuse(const char *reason, int final)
+{
+    Site *s = site_for(0);
+    if (s) memset8(s->t, 0, sizeof s->t);
+    tls_close();
+    s_checked = s_fresh = 0;
+    s_untrusted = !net_stop_asked();
+    s_final = final;
+    why(reason);
+}
+
+/* How the certificate is known to stand (x509_standing) was found after
+ * the first tickets were kept: what is shown with them is kept again. */
+void tls_stands(void)
+{
+    Site *s = s_checked && !s_resumed && !s_fresh ? site_for(0) : 0;
+    if (s) x509_shown(s->shown, 0);
+}
+#pragma GCC pop_options
+
 /* TLS-Exporter(label, context, length) (RFC 8446 7.5): 0 when there is
  * no TLS 1.3 session to export from. */
 int tls_export(const char *label, const u8 *ctx, int clen, u8 *out, int olen)
@@ -1363,6 +1683,23 @@ int tls_export(const char *label, const u8 *ctx, int clen, u8 *out, int olen)
     expand_label(s_exp, label, h_empty, 32, sec, 32);
     sha256(ctx, (u32)clen, hc);
     expand_label(sec, "exporter", hc, 32, out, olen);
+    return 1;
+}
+
+/* ---- a connection set aside (conn.c) -------------------------------------
+ * The open connection's keys, and what is known and shown of it, change
+ * places with the set-aside one's.  Only between records, with nothing
+ * half read; 0, and nothing changed, otherwise. */
+__attribute__((optimize("Os"))) int tls_swap(void)
+{
+    static Sess aside;
+    static u8 aside_shown[X509_SHOWN], shown[X509_SHOWN];
+    u8 *x = (u8 *)&s_c, *y = (u8 *)&aside, t;
+    u32 n = sizeof s_c;
+    if (s_up && (s_plain_pos != s_plain_len || s_hdr_n || s_hs_skip || s_eof)) return 0;
+    while (n--) { t = *x; *x++ = *y; *y++ = t; }
+    x509_shown(shown, 0); x509_shown(aside_shown, 1); memcpy8(aside_shown, shown, sizeof shown);
+    s_plain_len = s_plain_pos = s_hdr_n = s_hs_skip = s_eof = s_cancelled = 0;
     return 1;
 }
 

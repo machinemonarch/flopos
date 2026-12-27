@@ -1,4 +1,4 @@
-# The sites browzer's scripts are measured on (test/sites/run.py): common
+# The sites browzer's scripts are measured on (test/sites/scoreboard.py): common
 # sites of every kind, none anybody's favourites.  A line: the address,
 # then what on the serial wire shows its main purpose works (a regular
 # expression; none: the page came and its scripts ran).  Sites out of

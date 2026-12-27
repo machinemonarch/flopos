@@ -98,7 +98,7 @@ int bn_bits(const u32 *a, int n)
 int mont_init(Mont *M, const u8 *mod_be, int len)
 {
     u32 x;
-    int i, k;
+    int i, k, j, s;
 
     while (len > 0 && *mod_be == 0) { mod_be++; len--; }
     if (len <= 0 || len > BN_LIMBS * 4 - 4) return 0;
@@ -112,18 +112,30 @@ int mont_init(Mont *M, const u8 *mod_be, int len)
     for (i = 0; i < 5; i++) x *= 2 - M->m[0] * x;
     M->minv = (u32)(0 - x);
 
-    /* R mod m, then R^2 mod m: start from 1 and double, 32n times each. */
+    /* R mod m: start from 1 and double, 32n times.  R^2 mod m is R in
+     * Montgomery form, and 32n = j * 2^s with j odd: R mod m doubled j
+     * times is 2^j in that form, and each Montgomery squaring doubles the
+     * power, so s squarings make it R.  Doubling all the way, as this did,
+     * took twice as long, a quarter of a second for a 2048-bit key in the
+     * emulator, with no frame drawn; now the screen is drawn as it goes. */
     for (i = 0; i < M->n; i++) M->one[i] = 0;
     M->one[0] = 1;
-    for (k = 0; k < 64 * M->n; k++) {
+    for (k = 32 * M->n, j = 0; !(k & 1); k >>= 1) j++;    /* k: the odd part; j: the power of two */
+    s = j; j = k;
+    for (k = 0; k < 32 * M->n + j; k++) {
         u32 *t = k < 32 * M->n ? M->one : M->rr;
         u32 top;
+        if (!(k & 31)) {
+            busy_breathe();                  /* the screen and network now and then */
+            if (net_stop_asked()) return 0;  /* Esc (conn.c): given up, which no sum survives */
+        }
         if (k == 32 * M->n) for (i = 0; i < M->n; i++) M->rr[i] = M->one[i];
         top = t[M->n - 1] >> 31;
         for (i = M->n - 1; i > 0; i--) t[i] = (t[i] << 1) | (t[i - 1] >> 31);
         t[0] <<= 1;
         if (top || bn_cmp(t, M->m, M->n) >= 0) bn_sub(t, t, M->m, M->n);
     }
+    while (s--) mont_mul(M, M->rr, M->rr, M->rr);
     return 1;
 }
 
@@ -132,6 +144,7 @@ void mont_mul(const Mont *M, u32 *r, const u32 *a, const u32 *b)
 {
     static u32 t[BN_LIMBS + 2];
     int n = M->n, i, j;
+    busy_breathe();                      /* the screen and network now and then: before t is used */
 
     for (i = 0; i < n + 2; i++) t[i] = 0;
     for (i = 0; i < n; i++) {
@@ -183,6 +196,7 @@ void mont_pow(const Mont *M, u32 *r, const u32 *base, const u8 *exp, int elen)
     for (i = 0; i < M->n; i++) acc[i] = M->one[i];
     for (i = 0; i < elen; i++)
         for (b = 7; b >= 0; b--) {
+            if (net_stop_asked()) return;    /* Esc (conn.c): r is left; whoever asked says no */
             if (started) mont_mul(M, acc, acc, acc);
             if (exp[i] >> b & 1) { mont_mul(M, acc, acc, x); started = 1; }
         }

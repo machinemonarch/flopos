@@ -4,7 +4,9 @@
  * What time it is, where the time last came from, and how far to trust
  * the network for it (nts.c): signed only; signed, then the time server
  * the local network names; or signed, then any.  The three signed (NTS)
- * servers are asked in order and can be typed over.  Changes are written
+ * servers are asked in order and can be typed over.  Above them the zone
+ * (quarter hours from UTC: Enter an hour on, left and right a quarter) and
+ * whether summer time is Europe's or none.  Changes are written
  * to STATE.BIN at once.  Tab goes round, Enter changes or edits, Esc leaves.
  * ===========================================================================
  */
@@ -14,7 +16,7 @@
 #define H 23
 #define WIN_TEXT 134
 
-enum { R_TRUST, R_S1, R_S2, R_S3, B_SET, B_CLOSE, NSEL };
+enum { R_ZONE, R_SUMMER, R_TRUST, R_S1, R_S2, R_S3, B_SET, B_CLOSE, NSEL };
 
 static const char *s_trust_text[3] = {
     "signed only", "signed, then the network's", "signed, then any"
@@ -66,15 +68,25 @@ static int wrap(int ww, int x, int y, const char *t, u8 fg, u8 bg, int band)
     return rows;
 }
 
+/* One row of the menu: its mark, name and setting. */
+static void row(int ww, int y, int r, const char *name, const char *text)
+{
+    u8 bg = s_sel == r ? WIN_HILITE : WIN_PAPER;
+    if (s_sel == r) term_win_band(y, 2, ww - 3, bg);
+    term_win_text(3, y, s_sel == r ? ">" : " ", C_BRIGHT, bg);
+    term_win_text(5, y, name, C_DIM, bg);
+    term_win_text(14, y, text, C_BRIGHT, bg);
+}
+
 static void draw(void)
 {
     char line[96];
     u8 h, mi, se, mo, da;
     u16 yr;
     u8 hl = WIN_HILITE, pp = WIN_PAPER;
-    int i, y, ww;
+    int i, y, ww, gap = term_rows() >= H + 8, tall = H + gap * 5;   /* a row of air between settings, given the rows */
 
-    ww = term_win_open(W, H);
+    ww = term_win_open(W, tall);
     term_win_frame("clock", C_GREY);
 
     term_win_text(3, 2, "now", C_DIM, pp);
@@ -86,11 +98,16 @@ static void draw(void)
     y = 3 + wrap(ww, 14, 3, nts_source()[0] ? nts_source() : "not yet, this time", C_TEXT, pp, 0);
 
     y++;
-    if (s_sel == R_TRUST) term_win_band(y, 2, ww - 3, hl);
-    term_win_text(3, y, s_sel == R_TRUST ? ">" : " ", C_BRIGHT, s_sel == R_TRUST ? hl : pp);
-    term_win_text(5, y, "trust", C_DIM, s_sel == R_TRUST ? hl : pp);
-    term_win_text(14, y, s_trust_text[s_trust], C_BRIGHT, s_sel == R_TRUST ? hl : pp);
-    y++;
+    {
+        int q = (s8)nts_zone() + 4, a = q < 0 ? -q : q;
+        fmt_str(line, sizeof line, "UTC %c%u:%02u", q < 0 ? '-' : '+', (u32)a / 4, (u32)a % 4 * 15);
+    }
+    row(ww, y, R_ZONE, "zone", line);
+    y += 1 + gap;
+    row(ww, y, R_SUMMER, "summer", nts_zone() & 256 ? "no summer time" : "Europe's summer time");
+    y += 1 + gap;
+    row(ww, y, R_TRUST, "trust", s_trust_text[s_trust]);
+    y += 1 + gap;
 
     for (i = 0; i < 3; i++) {
         int sel = s_sel == R_S1 + i;
@@ -106,6 +123,7 @@ static void draw(void)
         } else y += wrap(ww, 14, y, s_srv[i][0] ? s_srv[i] : "-", C_TEXT, bg, sel);
     }
 
+    y += gap;
     term_win_text(5, y, "plain", C_DIM, pp);
     if (s_trust == 0) fmt_str(line, sizeof line, "never");
     else {
@@ -131,8 +149,9 @@ static void draw(void)
         y += 2;
     }
     if (s_status[0]) wrap(ww, 3, y, s_status, s_status_col, pp, 0);
-    term_win_text(3, H - 3, s_edit >= 0 ? "type it, \1enter\1 keeps it, \1esc\1 undoes"
-                                        : "\1tab\1 move   \1enter\1 change   \1esc\1 leave", C_DIM, pp);
+    term_win_text(3, tall - 3, s_edit >= 0 ? "type it, \1enter\1 keeps it, \1esc\1 undoes" :
+                  s_sel == R_ZONE ? "\1enter\1 +1 hour   \1left right\1 15 min   \1esc\1 leave"
+                                  : "\1tab\1 move   \1enter\1 change   \1esc\1 leave", C_DIM, pp);
 }
 
 static void set_now(void)
@@ -143,6 +162,19 @@ static void set_now(void)
     if (!net_online()) { status("No network.", C_ACCENT); return; }
     if (clock_from_network()) status("Set.", C_BRIGHT);
     else status(nts_source()[0] ? nts_source() : "Nothing answered.", C_ACCENT);
+    while (ui_key() >= 0) { }            /* the Esc that stopped it, and keys typed meanwhile, go */
+}
+
+/* The zone, by so many quarter hours: UTC-12:00 to UTC+14:00, round. */
+static void zone(int by)
+{
+    u32 z = nts_zone();
+    int q = (s8)z + by;                  /* from UTC+1, as it is kept */
+    if (s_sel != R_ZONE) return;
+    if (q > 52) q = -52;
+    if (q < -52) q = 52;
+    clock_zone((z & 256) | (u8)q);
+    keep();
 }
 
 void clockui_run(void)
@@ -151,7 +183,7 @@ void clockui_run(void)
 
     s_trust = nts_trust();
     for (i = 0; i < 3; i++) fmt_str(s_srv[i], sizeof s_srv[i], "%s", nts_server(i));
-    s_sel = R_TRUST;
+    s_sel = R_ZONE;
     s_edit = -1;
     s_status[0] = 0;
 
@@ -191,13 +223,17 @@ void clockui_run(void)
             break;
         case UK_LEFT:
             if (s_sel == B_CLOSE) s_sel = B_SET;
+            else zone(-1);
             break;
         case UK_RIGHT:
             if (s_sel == B_SET) s_sel = B_CLOSE;
+            else zone(1);
             break;
         case ' ':
         case UK_ENTER:
-            if (s_sel == R_TRUST) { s_trust = (s_trust + 1) % 3; keep(); }
+            if (s_sel == R_ZONE) zone(4);
+            else if (s_sel == R_SUMMER) { clock_zone(nts_zone() ^ 256); keep(); }
+            else if (s_sel == R_TRUST) { s_trust = (s_trust + 1) % 3; keep(); }
             else if (s_sel <= R_S3) {
                 int e = s_sel - R_S1;
                 fmt_str(s_buf, sizeof s_buf, "%s", s_srv[e]);

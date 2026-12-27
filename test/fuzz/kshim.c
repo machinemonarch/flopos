@@ -1,6 +1,7 @@
 /* kshim.c -- what the kernel would have given its own code, for targets
- * built from src/kernel/ files (x509, tls): memory, ROOTS.DAT (the file named
- * in FUZZ_ROOTS, made by run.py from its own authority), a clock that
+ * built from src/kernel/ files (x509, tls, revoke): memory, ROOTS.DAT (the
+ * file named in FUZZ_ROOTS, made by fuzz.py from its own authority) and
+ * WITHDRAW.DAT (the one named in FUZZ_GONE, or none), a clock that
  * says a day after that file was made so undamaged certificates are in
  * date, and random numbers that are the same every time, so that a
  * recorded conversation can be played back. */
@@ -11,7 +12,7 @@
 #include <time.h>
 #include <sys/stat.h>
 
-static u8 *s_file; static u32 s_file_len;
+static u8 *s_file[2]; static u32 s_file_len[2];   /* ROOTS.DAT; WITHDRAW.DAT (FUZZ_GONE, if a target names one) */
 static u32 s_rand = 1, s_now;
 
 void kshim_reset(void) { s_rand = 1; s_now = 1000; }
@@ -21,22 +22,22 @@ void hgive_back(void *p, usize bytes) { (void)p; (void)bytes; }   /* a leak, as 
 int fs_mount(void) { return 1; }
 int fs_find(const char *name, FsFile *f)
 {
-    if (!s_file) {
-        const char *path = getenv("FUZZ_ROOTS");
+    int k = name[0] == 'W';
+    if (!s_file[k]) {
+        const char *path = getenv(k ? "FUZZ_GONE" : "FUZZ_ROOTS");
         FILE *fp = path ? fopen(path, "rb") : 0;
-        (void)name;
         if (!fp) return 0;
-        s_file = malloc(400000);
-        s_file_len = (u32)fread(s_file, 1, 400000, fp);
+        s_file[k] = malloc(400000);
+        s_file_len[k] = (u32)fread(s_file[k], 1, 400000, fp);
         fclose(fp);
     }
-    f->first = 2; f->size = s_file_len;
+    f->first = 2 + (u32)k; f->size = s_file_len[k];
     return 1;
 }
 int fs_read(const FsFile *f, u8 *buf, u32 max)
 {
     u32 n = f->size < max ? f->size : max;
-    memcpy(buf, s_file, n);
+    memcpy(buf, s_file[f->first == 3], n);
     return (int)n;
 }
 int rtc_read(u8 *hour, u8 *min, u8 *sec, u16 *year, u8 *month, u8 *day)
@@ -63,6 +64,11 @@ int rtc_utc(u32 *date, u32 *tod)
     return 1;
 }
 u32  ms_now(void) { return s_now += 7; }
+void busy_breathe(void) { }                 /* no screen here */
+int busy_share(int pct) { (void)pct; return 0; }
+int  net_stop_asked(void) { return 0; }
+volatile u8 g_esc_hit;
+void net_give_up_at(u32 at) { (void)at; }
 void rand_add(u32 v) { (void)v; }
 void rand_bytes(u8 *out, int n)
 {

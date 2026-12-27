@@ -18,7 +18,7 @@
 
 enum { R_HOW, R_ADDR, R_MASK, R_GW, R_DNS, B_APPLY, B_ASK, B_CLOSE, NSEL };
 
-static const char *s_label[4] = { "address", "mask", "way out", "names" };
+static const char *s_label[4] = { "address", "mask", "gateway", "names" };
 
 static int  s_how;                       /* 0 automatic, 1 by hand         */
 static char s_field[4][16];

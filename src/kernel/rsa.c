@@ -40,6 +40,7 @@ static int rsa_open(const u8 *n, int nlen, const u8 *e, int elen,
     if (!bn_from_be(s_x, s_m.n, sig, slen)) return 0;
     if (bn_cmp(s_x, s_m.m, s_m.n) >= 0) return 0;
     mont_pow(&s_m, s_x, s_x, e, elen);
+    if (net_stop_asked()) return 0;                     /* Esc on the way: not checked, so no */
     *k = nlen;
     bn_to_be(s_em, nlen, s_x, s_m.n);
     return 1;

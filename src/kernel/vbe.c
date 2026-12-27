@@ -131,7 +131,6 @@ int vbe_probe(void)
     return 1;
 }
 
-int  vbe_present(void)  { return s_present; }
 u16  vbe_version(void)  { return s_version; }
 u32  vbe_vram_kb(void)  { return s_vram_kb; }
 const char *vbe_oem(void) { return s_oem; }

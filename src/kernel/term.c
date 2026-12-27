@@ -56,15 +56,12 @@ static int s_pitch = SCR_W, s_vw = SCR_W, s_vh = SCR_H, s_scale = 1;
 static u16 s_big[FONT_GLYPHS][10];
 static int s_big_for = -1;
 
-static void build_big(void)
+/* Small over fast: the whole font once a face, an app's letter as drawn. */
+static __attribute__((optimize("Os"))) void big_of(const u8 *src, int w, int h, u16 *out)
 {
-    const Face *f = s_face;
-    int w = f->w, h = f->h, g, col, row;
-
-    for (g = 0; g < FONT_GLYPHS; g++) {
-        const u8 *src = f->glyphs + g * w;
-        for (col = 0; col < w * 2; col++) s_big[g][col] = 0;
-
+    int col, row;
+    for (col = 0; col < w * 2; col++) out[col] = 0;
+    {
         for (col = 0; col < w; col++) {
             for (row = 0; row < h; row++) {
 #define ON(cx, cy) ((cx) >= 0 && (cx) < w && (cy) >= 0 && (cy) < h && \
@@ -83,13 +80,19 @@ static void build_big(void)
                 if (col > 0 && d == c && d != b && c != a) e2 = c;
                 if (b == d && b != a && d != c) e3 = d;
 
-                if (e0) s_big[g][col * 2]     |= (u16)(1u << (row * 2));
-                if (e1) s_big[g][col * 2 + 1] |= (u16)(1u << (row * 2));
-                if (e2) s_big[g][col * 2]     |= (u16)(1u << (row * 2 + 1));
-                if (e3) s_big[g][col * 2 + 1] |= (u16)(1u << (row * 2 + 1));
+                if (e0) out[col * 2]     |= (u16)(1u << (row * 2));
+                if (e1) out[col * 2 + 1] |= (u16)(1u << (row * 2));
+                if (e2) out[col * 2]     |= (u16)(1u << (row * 2 + 1));
+                if (e3) out[col * 2 + 1] |= (u16)(1u << (row * 2 + 1));
             }
         }
     }
+}
+
+static void build_big(void)
+{
+    int g;
+    for (g = 0; g < FONT_GLYPHS; g++) big_of(s_face->glyphs + g * s_face->w, s_face->w, s_face->h, s_big[g]);
     s_big_for = (int)(s_face - &g_faces[0]);
 }
 
@@ -106,15 +109,11 @@ static void build_big(void)
 static u16 (*s_fine)[8];                 /* FONT_GLYPHS of them, from the heap: the kernel's own memory is full */
 static int s_fine_for = -1;
 
-static void build_fine(void)
+static __attribute__((optimize("Os"))) void fine_of(const Face *f, const u8 *src, u16 *out)
 {
-    const Face *f = s_face;
-    int w = f->w, h = f->h, g, col, row;
+    int w = f->w, h = f->h, col, row;
     u8 lv[8][8];
-    if (h > 8 || f->adv > 8) return;
-    if (!s_fine) s_fine = (u16 (*)[8])halloc(FONT_GLYPHS * 8 * sizeof(u16));
-    for (g = 0; g < FONT_GLYPHS; g++) {
-        const u8 *src = f->glyphs + g * w;
+    {
 #define ON(cx, cy) ((cx) >= 0 && (cx) < w && (cy) >= 0 && (cy) < h && ((src[cx] >> (cy)) & 1))
         for (row = 0; row < 8; row++) for (col = 0; col < 8; col++) lv[row][col] = 0;
         for (col = 0; col < w; col++)
@@ -140,9 +139,18 @@ static void build_fine(void)
         for (row = 0; row < 8; row++) {
             u16 v = 0;
             for (col = 7; col >= 0; col--) v = (u16)((v << 2) | lv[row][col]);
-            s_fine[g][row] = v;
+            out[row] = v;
         }
     }
+}
+
+static void build_fine(void)
+{
+    const Face *f = s_face;
+    int g;
+    if (f->h > 8 || f->adv > 8) return;
+    if (!s_fine) s_fine = (u16 (*)[8])halloc(FONT_GLYPHS * 8 * sizeof(u16));
+    for (g = 0; g < FONT_GLYPHS; g++) fine_of(f, f->glyphs + g * f->w, s_fine[g]);
     s_fine_for = (int)(s_face - &g_faces[0]);
 }
 
@@ -228,7 +236,6 @@ void term_clear(void)
 void term_colour(u8 c) { s_colour = c; }
 
 void term_zalgo(int on) { s_zalgo = on ? 1 : 0; }
-int  term_zalgo_on(void) { return s_zalgo; }
 
 /* ---- every line is born with an affliction ----------------------------
  * A line is given its treatment at the moment it comes into existence,
@@ -244,7 +251,8 @@ int  term_zalgo_on(void) { return s_zalgo; }
 #define ST_RUNES   5
 #define ST_SHIVER  6
 #define ST_FADE    7
-#define ST_COUNT   8
+#define ST_RAINBOW 8
+#define ST_COUNT   9
 
 /* Text that came from somewhere else -- a web page -- is for reading, so
  * lines born while this is on are plain whatever the quirks are doing. */
@@ -344,23 +352,6 @@ int  term_cursor_col(void) { return s_col; }
  * avoid opening with a blank line on an empty screen. */
 int  term_at_origin(void) { return s_line == 0 && s_col == 0; }
 
-void term_set_cursor_col(int c)
-{
-    if (c < 0) c = 0;
-    if (c > COLS) c = COLS;
-    s_col = c;
-}
-
-void term_rule(void)
-{
-    int i;
-    u8 save = s_colour;
-    s_colour = C_GREY;
-    for (i = 0; i < COLS - 2; i++) term_putc(FR_H);
-    s_colour = save;
-    term_newline();
-}
-
 /* ---- frames ----------------------------------------------------------- *
  * The terminal is a stream, not a surface, so a frame here is three calls
  * that print their own rows into it rather than something drawn at a
@@ -441,7 +432,6 @@ void term_scroll_view(int lines)
 }
 
 void term_scroll_home(void) { s_view = 0; }
-int  term_scrolled(void) { return s_view; }
 
 /* ---- the input line lives in the terminal's current row ---------------
  * The shell writes a prompt, remembers the column it stopped at, and from
@@ -449,6 +439,18 @@ int  term_scrolled(void) { return s_view; }
  * on every frame.  That way the input is part of the scrollback the moment
  * it is committed, and there is only one renderer.
  */
+/* The next term_input_line shows characters a up to b as picked. */
+static int s_pick_a = -1, s_pick_b = -1;
+void term_input_pick(int a, int b) { s_pick_a = a; s_pick_b = b; }
+
+/* A copy, seen: the picked block goes gold a moment. */
+static u32 s_copied_at;
+void term_pick_copied(void) { s_copied_at = ms_now() | 1; }
+/* Where the picked cells are, for term_render to light them up: which
+ * line, and its columns c0 up to c1. */
+static u32 s_lit_line = ~0u;
+static int s_lit_c0, s_lit_c1;
+
 void term_input_line(int from_col, const char *s, int caret, u8 colour)
 {
     Cell *r = row_of(s_line);
@@ -464,8 +466,15 @@ void term_input_line(int from_col, const char *s, int caret, u8 colour)
     for (i = 0; i < avail; i++) {
         c = ch_next(&s);                 /* 0 at the end, and stays there  */
         r[from_col + i].ch  = c ? (u16)c : ' ';
-        r[from_col + i].col = c ? colour : 0;
+        r[from_col + i].col = !c ? 0 : colour;
     }
+    s_lit_line = ~0u;
+    if (s_pick_a >= 0 && s_pick_b > s_pick_a) {
+        s_lit_line = s_line;
+        s_lit_c0 = from_col + (s_pick_a > off ? s_pick_a - off : 0);
+        s_lit_c1 = from_col + s_pick_b - off;
+    }
+    s_pick_a = s_pick_b = -1;            /* once: the next drawing asks again */
     s_col = from_col + (caret - off);
     if (s_col > COLS) s_col = COLS;
 }
@@ -627,35 +636,42 @@ static int style_cell(u8 st, int c, u32 abs, u32 t,
         break;
     }
 
+    case ST_RAINBOW:
+        /* Letter by letter round the neon loop, which turns by itself;
+         * the letters walk along it as well, so it moves even where the
+         * loop's turning is not seen. */
+        *colour = (u8)(PAL_NEON + ((c + (int)(t >> 9)) & (PAL_NEON_N - 1)));
+        break;
+
     default:
         break;
     }
     return 0;
 }
 
-/* Frames shine: every frame piece, whoever draws it, is coloured from a
- * loop of sixteen neon colours by where it is on the screen (down the
- * diagonal, so neighbouring cells join), with every other pixel taken
- * half a band on, which blends the bands.  The loop itself turns in the
- * palette (mood_neon), so the shimmer costs no drawing at all. */
+/* Frames shine: every frame piece of FLOPOS's own (0x90..0xAF), whoever
+ * draws it, is coloured from a loop of sixteen neon colours by where it
+ * is on the screen (down the diagonal, so neighbouring cells join), with
+ * every other pixel taken half a band on, which blends the bands.  The loop itself turns in the
+ * palette (mood_neon), so the shimmer costs no drawing at all.  A colour
+ * of -1 asks for the neon; a text's box lines (CH_BOXES) pass their ink,
+ * as a DOS text has no colours. */
 #define NEON(x, y) ((u8)(PAL_NEON + ((((x) + (y) + ((((x) ^ (y)) & 1) << 3)) >> 4) & (PAL_NEON_N - 1))))
 
-static void hrun(u8 *dst, int x0, int x1, int y, u8 colour)
+static void hrun(u8 *dst, int x0, int x1, int y, int colour)
 {
-    (void)colour;
     if (y < 0 || y >= s_vh) return;
     if (x0 < 0) x0 = 0;
     if (x1 >= s_pitch) x1 = s_pitch - 1;
-    for (; x0 <= x1; x0++) dst[y * s_pitch + x0] = NEON(x0, y);
+    for (; x0 <= x1; x0++) dst[y * s_pitch + x0] = colour < 0 ? NEON(x0, y) : (u8)colour;
 }
 
-static void vrun(u8 *dst, int x, int y0, int y1, u8 colour)
+static void vrun(u8 *dst, int x, int y0, int y1, int colour)
 {
-    (void)colour;
     if (x < 0 || x >= s_pitch) return;
     if (y0 < 0) y0 = 0;
     if (y1 >= s_vh) y1 = s_vh - 1;
-    for (; y0 <= y1; y0++) dst[y0 * s_pitch + x] = NEON(x, y0);
+    for (; y0 <= y1; y0++) dst[y0 * s_pitch + x] = colour < 0 ? NEON(x, y0) : (u8)colour;
 }
 
 /* Frames, rules and shading are drawn to the cell instead of being carried
@@ -665,54 +681,67 @@ static void vrun(u8 *dst, int x, int y0, int y1, u8 colour)
  * size it happens to be, with no art to redraw.
  *
  * The low four bits say which arms the cell puts out, so a corner is two
- * of them, a tee is three, and there is no table to keep straight. */
-static void blit_cell(u8 *dst, int x, int y, int ch, u8 colour)
+ * of them, a tee is three, and there is no table to keep straight.  Past
+ * one byte (an app's DOS text, lib/textfile), CH_BOXES says which of them
+ * are double too, and CH_PART and CH_QUARTERS fill part of the cell. */
+static __attribute__((noinline, optimize("Os"))) void cell_fill(u8 *dst, int x, int y, int x0, int y0, int x1, int y1, int ch, u8 colour)
+{
+    int px, py;
+    for (py = y0; py < y1; py++) {
+        int ay = y + py;
+        if (ay < 0 || ay >= s_vh) continue;
+        for (px = x0; px < x1; px++) {
+            int ax = x + px, on;
+            if (ax < 0 || ax >= s_pitch) continue;
+            /* Keyed to absolute position, not to the cell, so that
+             * neighbouring cells of the same shade tile seamlessly. */
+            switch (ch) {
+            case CH_SHADE1: on = !(ax & 1) && !(ay & 1);  break;
+            case CH_SHADE2: on = ((ax ^ ay) & 1) == 0;    break;
+            case CH_SHADE3: on = (ax & 1) || (ay & 1);    break;
+            default:        on = 1;                       break;
+            }
+            if (on) dst[ay * s_pitch + ax] = colour;
+        }
+    }
+}
+
+static __attribute__((noinline, optimize("Os"))) void blit_cell(u8 *dst, int x, int y, int ch, u8 colour)
 {
     int w = s_face->adv * s_scale, h = s_face->pitch * s_scale;
     int mx = x + (w - 1) / 2, my = y + (h - 1) / 2;
-    int m = ch & 15;
-    int px, py;
+    int m = ch & 15, d, k, ink = -1;
 
-    if (ch >= CH_SHADE1) {
-        for (py = 0; py < h; py++) {
-            int ay = y + py;
-            if (ay < 0 || ay >= s_vh) continue;
-            for (px = 0; px < w; px++) {
-                int ax = x + px, on;
-                if (ax < 0 || ax >= s_pitch) continue;
-                /* Keyed to absolute position, not to the cell, so that
-                 * neighbouring cells of the same shade tile seamlessly. */
-                switch (ch) {
-                case CH_SHADE1: on = !(ax & 1) && !(ay & 1);  break;
-                case CH_SHADE2: on = ((ax ^ ay) & 1) == 0;    break;
-                case CH_SHADE3: on = (ax & 1) || (ay & 1);    break;
-                default:        on = 1;                       break;
-                }
-                if (on) dst[ay * s_pitch + ax] = colour;
-            }
+    if (ch >= CH_QUARTERS) {
+        for (k = 0; k < 4; k++)
+            if (ch >> k & 1) cell_fill(dst, x, y, k & 1 ? w / 2 : 0, k & 2 ? h / 2 : 0, k & 1 ? w : w / 2, k & 2 ? h : h / 2, CH_FILL, colour);
+        return;
+    }
+    if (ch >= CH_PART) {                     /* m eighths, from the foot, the left, the top or the right */
+        k = ch >> 4 & 3;
+        cell_fill(dst, x, y, k == 3 ? w - (w * m + 4) / 8 : 0, k ? 0 : h - (h * m + 4) / 8,
+                  k == 1 ? (w * m + 4) / 8 : w, k == 2 ? (h * m + 4) / 8 : h, CH_FILL, colour);
+        return;
+    }
+    if (ch >= CH_BOXES) d = ch >> 4 & 15, ink = colour;
+    else if (ch == CH_BAR) { cell_fill(dst, x, y, 0, h / 4, w, h, CH_FILL, colour); return; }   /* rows of bars stay apart */
+    else if (ch >= CH_SHADE1) { cell_fill(dst, x, y, 0, 0, w, h, ch, colour); return; }
+    else d = (ch & 0xF0) == CH_FRAME2 ? 15 : 0;
+
+    /* A double arm is two strokes a pixel either side of where the single
+     * one goes.  They run a pixel past the centre where the arms across
+     * them are double too, so a corner closes instead of leaving its elbow
+     * hanging open; a single arm, to meet the double ones across it. */
+    {
+        int oh = (d & (FR_UP | FR_DOWN)) != 0, ov = (d & (FR_LEFT | FR_RIGHT)) != 0;
+        for (k = -1; k <= 1; k++) {
+            int a = k ? d : ~d;                  /* the arms drawn here: double ones off the centre, single ones on it */
+            if (m & a & FR_LEFT)  hrun(dst, x, mx + oh, my + k, ink);
+            if (m & a & FR_RIGHT) hrun(dst, mx - oh, x + w - 1, my + k, ink);
+            if (m & a & FR_UP)    vrun(dst, mx + k, y, my + ov, ink);
+            if (m & a & FR_DOWN)  vrun(dst, mx + k, my - ov, y + h - 1, ink);
         }
-        return;
     }
-
-    if ((ch & 0xF0) == CH_FRAME2) {
-        /* Two strokes a pixel either side of where the single one goes.
-         * Each runs a pixel past the centre, so a corner closes instead of
-         * leaving its elbow hanging open. */
-        if (m & FR_LEFT)  { hrun(dst, x, mx + 1, my - 1, colour);
-                            hrun(dst, x, mx + 1, my + 1, colour); }
-        if (m & FR_RIGHT) { hrun(dst, mx - 1, x + w - 1, my - 1, colour);
-                            hrun(dst, mx - 1, x + w - 1, my + 1, colour); }
-        if (m & FR_UP)    { vrun(dst, mx - 1, y, my + 1, colour);
-                            vrun(dst, mx + 1, y, my + 1, colour); }
-        if (m & FR_DOWN)  { vrun(dst, mx - 1, my - 1, y + h - 1, colour);
-                            vrun(dst, mx + 1, my - 1, y + h - 1, colour); }
-        return;
-    }
-
-    if (m & FR_LEFT)  hrun(dst, x, mx, my, colour);
-    if (m & FR_RIGHT) hrun(dst, mx, x + w - 1, my, colour);
-    if (m & FR_UP)    vrun(dst, mx, y, my, colour);
-    if (m & FR_DOWN)  vrun(dst, mx, my, y + h - 1, colour);
 }
 
 /* A text colour at about half its brightness: the same ramp, further
@@ -729,25 +758,78 @@ static u8 soft_of(u8 c, int twentieths)
 }
 
 /* A shaded face's letter: its rows (two bits a pixel) and how many. */
-static const u16 *shaded(int c, int *rows)
+static __attribute__((noinline)) const u16 *shaded(int gi, int *rows)
 {
     const Face *f = s_face;
-    if (f->lv) { *rows = f->lh; return f->lv + glyph_index(c) * f->lh; }
-    if (f->sharp && s_fine_for == (int)(f - &g_faces[0])) { *rows = f->h; return s_fine[glyph_index(c)]; }
+    if (f->lv) { *rows = f->lh; return f->lv + gi * f->lh; }
+    if (f->sharp && s_fine_for == (int)(f - &g_faces[0])) { *rows = f->h; return s_fine[gi]; }
     return 0;
 }
 
 /* The ink's width and height on the screen. */
 static int ink_w(void) { return s_face->lv ? s_face->adv - 1 : s_face->w * s_scale; }
 
+/* Korean at the screen's own pixels, in the middle of the cell, where a
+ * cell has the room (eight by twelve: every face on the big screen but
+ * fine).  0 where it has not, and the font's '?' is drawn instead. */
+static int blit_hangul(u8 *dst, int x, int y, int c, u8 colour)
+{
+    u16 r[11];
+    int cw = s_face->adv * s_scale, ch = s_face->pitch * s_scale, row, col;
+    if (c < 0x3131 || cw < 8 || ch < 12 || !hangul_rows(c, r)) return 0;
+    x += (cw - 8) / 2;
+    y += (ch - 12) / 2;
+    for (row = 0; row < 11; row++) {
+        u8 *q = dst + (y + row) * s_pitch + x;
+        if (y + row < 0 || y + row >= s_vh) continue;
+        for (col = 0; col < 7; col++)
+            if ((r[row] >> col) & 1 && x + col >= 0 && x + col < s_pitch) q[col] = colour;
+    }
+    return 1;
+}
+
+/* An app's own letters (term_letters), in its memory for as long as it
+ * runs: 32 bytes each, as app.h's letters says. */
+static const u8 *s_lt;
+static int s_lt_n;
+
+void term_letters(const u8 *art, int n) { s_lt = art; s_lt_n = n; }
+
+static int is_letter(int c) { return (unsigned)(c - CH_LETTER) < (unsigned)s_lt_n; }
+
+/* An app's letter in the face now: its columns, and in *g its rows at
+ * double size or shaded (made in own, or the easy face's it carries); 0
+ * when it is drawn plain. */
+static __attribute__((noinline, optimize("Os"))) const u8 *letter_of(int c, u16 *own, const u16 **g, int *lh)
+{
+    const Face *f = s_face;
+    const u8 *lt = s_lt + (c - CH_LETTER) * 32, *cols = lt + (f->w == 4 ? 27 : 22);
+    *g = 0;
+    if (s_scale > 1) big_of(cols, f->w, f->h, own), *g = own;
+    else if (f->lv) *lh = f->lh, *g = (const u16 *)lt;
+    else if (f->sharp && s_fine_for == (int)(f - &g_faces[0])) *lh = f->h, fine_of(f, cols, own), *g = own;
+    return cols;
+}
+
 static void blit_glyph(u8 *dst, int x, int y, int c, u8 colour)
 {
     const Face *f = s_face;
     u8 *p = dst + y * s_pitch + x;
-    int col;
+    int col, lh = 0;
+    const u8 *cols;
+    const u16 *g;
+    u16 own[10];
+
+    if (is_letter(c)) cols = letter_of(c, own, &g, &lh);
+    else {
+        int gi;
+        if (c >= 0x3131 && blit_hangul(dst, x, y, c, colour)) return;
+        gi = glyph_index(c);
+        cols = f->glyphs + gi * f->w;
+        g = s_scale > 1 ? s_big[gi] : shaded(gi, &lh);
+    }
 
     if (s_scale > 1) {
-        const u16 *g = s_big[glyph_index(c)];
         for (col = 0; col < f->w * 2; col++) {
             u16 bits = g[col];
             u8 *q = p + col;
@@ -760,14 +842,11 @@ static void blit_glyph(u8 *dst, int x, int y, int c, u8 colour)
         return;
     }
 
-    {
+    if (g) {
         /* Three brightnesses: the ink, the half-bright pixels that fill
          * out a stroke, the dimmer ones that round off a curve. */
-        int lh;
-        const u16 *g = shaded(c, &lh);
         u8 shade[4];
         int row;
-        if (!g) goto plain;
         shade[0] = 0;
         shade[3] = colour;
         shade[2] = soft_of(colour, 12);
@@ -783,17 +862,13 @@ static void blit_glyph(u8 *dst, int x, int y, int c, u8 colour)
         return;
     }
 
-plain:
-    {
-        const u8 *g = f->glyphs + glyph_index(c) * f->w;
-        for (col = 0; col < f->w; col++) {
-            u8 bits = g[col];
-            u8 *q = p + col;
-            while (bits) {
-                if (bits & 1) *q = colour;
-                bits >>= 1;
-                q += s_pitch;
-            }
+    for (col = 0; col < f->w; col++) {
+        u8 bits = cols[col];
+        u8 *q = p + col;
+        while (bits) {
+            if (bits & 1) *q = colour;
+            bits >>= 1;
+            q += s_pitch;
         }
     }
 }
@@ -829,6 +904,7 @@ static int s_win_bare;                   /* no paper, no shadow             */
 static u16 (*s_dr_ch)[WIN_W];
 static u8  (*s_dr_fg)[WIN_W], (*s_dr_bg)[WIN_W], (*s_dr_at)[WIN_W];
 static int s_win_fresh = 1;              /* draw every cell next time       */
+static int s_cover;                      /* pixel rows the HUD covers: see term_cover */
 
 static void win_alloc(void)
 {
@@ -842,6 +918,11 @@ static void win_alloc(void)
     s_dr_at  = (u8 (*)[WIN_W])halloc(WIN_H * WIN_W);
 }
 static int s_open_w, s_open_h, s_open_c, s_open_r;   /* the window as last opened */
+/* An app's picture over the window (term_win_picture): in the app's own
+ * memory, drawn again whenever a cell under it is. */
+static const u8 *s_pic;
+static int s_pic_x, s_pic_y, s_pic_w, s_pic_h, s_pic_new;
+static int s_pic_clear;                  /* colour 0 lets the cells under it show (owl's books) */
 static int s_dirty_y0 = -1, s_dirty_y1 = -1;   /* pixel rows drawn this frame */
 
 
@@ -870,7 +951,7 @@ int term_win_open(int w, int h)
      * does, every time -- needs only the cells that differ, which the
      * shadow arrays find. */
     if (!s_win_on || s_win_bare || w != s_open_w || h != s_open_h || s_win_c != s_open_c || s_win_r != s_open_r)
-        s_win_fresh = 1;
+        s_win_fresh = 1, s_pic = 0;
     s_open_w = w; s_open_h = h; s_open_c = s_win_c; s_open_r = s_win_r;
     s_win_on = 1;
     s_win_bare = 0;
@@ -888,7 +969,18 @@ void term_win_bare(void)
     s_win_bare = 1;
 }
 
-void term_win_close(void) { s_win_on = 0; s_win_fresh = 1; }
+void term_win_close(void) { s_win_on = 0; s_win_fresh = 1; s_pic = 0; }
+
+/* The window's size in pixels, width << 16 | height; and the picture to
+ * lay over it from now on (0: none). */
+int term_win_picture(int x, int y, int w, int h, const u8 *pix)
+{
+    if (s_pic_clear || h < 0) s_win_fresh = 1;   /* the cells a see-through one lay over: drawn again */
+    s_pic_clear = h < 0;
+    if (h < 0) h = -h;
+    s_pic = pix; s_pic_x = x; s_pic_y = y; s_pic_w = w; s_pic_h = h; s_pic_new = 1;
+    return (s_win_w * s_face->adv * s_scale) << 16 | (s_win_h * s_face->pitch * s_scale);
+}
 
 /* Does a window with paper cover every cell of the screen?  A cell left
  * clear would show what is under it, so then it does not count. */
@@ -944,8 +1036,8 @@ void term_win_put(int x, int y, int ch, u8 fg, u8 bg)
 }
 
 
-u8 g_key_colour = PAL_KEY;              /* pink, unless a program has asked for its own look */
-/* \1 in the text turns pink on, for a key to press, and off again.
+u8 g_key_colour = PAL_KEY;              /* green, unless a program has asked for its own look */
+/* \1 in the text turns green on, for a key to press, and off again.
  * Text never runs onto the frame at the sides: what does not fit is left
  * out.  (A program's name sits in the top edge, where it belongs.) */
 int term_win_text(int x, int y, const char *t, u8 fg, u8 bg)
@@ -987,8 +1079,6 @@ void term_win_frame(const char *title, u8 fg)
         term_win_put(2, 0, ' ', fg, WIN_PAPER);
         x = term_win_text(3, 0, title, C_BRIGHT, WIN_PAPER);
         term_win_put(x, 0, ' ', fg, WIN_PAPER);
-        x = term_win_text(x + 1, 0, FLOPOS_VERSION, g_key_colour == PAL_KEY ? C_DIM : PAL_OLIVE, WIN_PAPER);   /* quiet: grey, or dim gold in the red, gold and green look */   /* every program says which FLOPOS it came with */
-        term_win_put(x, 0, ' ', fg, WIN_PAPER);
     }
 }
 
@@ -1001,13 +1091,14 @@ static void blit_styled(u8 *dst, int x, int y, int c, u8 colour, u8 attr)
     const Face *f = s_face;
     int cols = f->w * s_scale, rows = f->h * s_scale, col, row;
 
-    if (!(attr & (ATTR_BOLD | ATTR_ITALIC))) { blit_glyph(dst, x, y, c, colour); return; }
+    if (!(attr & (ATTR_BOLD | ATTR_ITALIC)) || c >= CH_LETTER) { blit_glyph(dst, x, y, c, colour); return; }   /* an app's letter: as it is */
+    if (c >= 0x3131 && blit_hangul(dst, x, y, c, colour)) return;   /* Korean has no bold or italic */
 
     {
         /* A shaded letter: each row's shades, made one pixel wider for
          * bold (the brighter of the two wins) and slid right for italic. */
         int lh;
-        const u16 *g = shaded(c, &lh);
+        const u16 *g = shaded(glyph_index(c), &lh);
         if (g) {
             u8 shade[4], lv[12];
             shade[0] = 0; shade[3] = colour;
@@ -1059,6 +1150,27 @@ static void fill_rect(u8 *dst, int x, int y, int w, int h, u8 colour)
     for (r = 0; r < h; r++) memset8(dst + (y + r) * s_pitch + x, colour, (usize)w);
 }
 
+/* The app's picture, cut to the window (which is on the screen), if it is
+ * new or anything drawn lately may lie under it. */
+static __attribute__((noinline, optimize("Os"))) void pic_draw(u8 *dst, int ox, int oy, int ww, int wh)
+{
+    int y, x0 = s_pic_x < 0 ? 0 : s_pic_x, y0 = s_pic_y < 0 ? 0 : s_pic_y;
+    int x1 = s_pic_x + s_pic_w, y1 = s_pic_y + s_pic_h;
+    if (!s_pic || !(s_pic_new || (s_dirty_y0 >= 0 && s_dirty_y0 < oy + y1 && s_dirty_y1 >= oy + s_pic_y))) return;
+    s_pic_new = 0;
+    if (x1 > ww) x1 = ww;
+    if (y1 > wh) y1 = wh;
+    if (x1 <= x0 || y1 <= y0) return;
+    for (y = y0; y < y1; y++) {
+        u8 *d = dst + (oy + y) * s_pitch + ox + x0;
+        const u8 *p = s_pic + (y - s_pic_y) * s_pic_w + (x0 - s_pic_x);
+        int x;
+        if (!s_pic_clear) memcpy8(d, p, (usize)(x1 - x0));
+        else for (x = 0; x < x1 - x0; x++) if (p[x]) d[x] = p[x];
+    }
+    dirty(oy + y0, oy + y1 - 1);
+}
+
 static void render_window(u8 *dst, int only_changed)
 {
     const Face *f = s_face;
@@ -1078,7 +1190,9 @@ static void render_window(u8 *dst, int only_changed)
 
     for (y = 0; y < s_win_h; y++) {
         u16 order[WIN_W];
-        int turned = bidi_order(s_win_ch[y], s_win_w, order);   /* Hebrew: right to left */
+        int turned;
+        if (oy + (y + 2) * ch <= s_cover) continue;           /* under the HUD, a row clear of it */
+        turned = bidi_order(s_win_ch[y], s_win_w, order);       /* Hebrew: right to left */
         for (x = 0; x < s_win_w; x++) {
             int lx = turned ? (order[x] & ~BIDI_MIRROR) : x;
             int px = ox + x * cw, py = oy + y * ch;
@@ -1111,10 +1225,48 @@ static void render_window(u8 *dst, int only_changed)
             blit_styled(dst, px, py, c, fg, at);
         }
     }
+    pic_draw(dst, ox, oy, s_win_w * cw, s_win_h * ch);
 }
+
+#if defined(FLOPOS_AB) || defined(FLOPOS_TEST)
+/* What the screen says, down the wire (Ctrl-\\ from the far end): the
+ * terminal's rows, then a window's if one is open.  Letters past ASCII as
+ * '?'; trailing blanks dropped. */
+static void wire_line(const char *tag, const u16 *ch, int stride, int n)
+{
+    char line[STRIDE + 2];
+    int i, e = 0;
+    for (i = 0; i < n && i < STRIDE; i++) {
+        int c = stride ? ((const Cell *)(const void *)ch)[i].ch : ch[i];
+        line[i] = (char)(c >= 32 && c < 127 ? c : c ? '?' : ' ');
+        if (line[i] != ' ') e = i + 1;
+    }
+    line[e] = 0;
+    serial_printf("%s%s\n", tag, line);
+}
+
+static void wire_look(void)
+{
+    u32 base = (s_line >= (u32)(ROWS - 1)) ? s_line - (ROWS - 1) : 0;
+    int r;
+    serial_printf("[screen] %dx%d\n", COLS, ROWS);
+    if ((u32)s_view <= base) base -= (u32)s_view; else base = 0;
+    if (!term_win_covers())
+        for (r = 0; r < ROWS; r++) wire_line("| ", &row_of(base + (u32)r)->ch, 1, COLS);
+    if (s_win_on) {
+        serial_printf("[screen] window %dx%d\n", s_win_w, s_win_h);
+        for (r = 0; r < s_win_h; r++) wire_line("# ", s_win_ch[r], 0, s_win_w);
+    }
+    serial_printf("[screen] end\n");
+}
+
+#endif
 
 void term_render(u8 *dst, u32 t)
 {
+#if defined(FLOPOS_AB) || defined(FLOPOS_TEST)
+    if (g_wire_look) { g_wire_look = 0; wire_look(); }
+#endif
     const Face *f = s_face;
     u32 base;
     int r;
@@ -1127,6 +1279,9 @@ void term_render(u8 *dst, u32 t)
     /* A window covering everything: only it, and only where it changed
      * (every cell the first time, and after anything else drew). */
     if (term_win_covers()) {
+        /* the strips its cells leave at the edges get its paper: the
+         * background's colours are the app's to change (api palette) */
+        if (s_win_fresh) fill_rect(dst, 0, 0, s_vw, s_vh, WIN_PAPER);
         render_window(dst, !s_win_fresh);
         s_win_fresh = 0;
         return;
@@ -1147,6 +1302,7 @@ void term_render(u8 *dst, u32 t)
         row = row_of(abs);
         y = r * f->pitch * s_scale;
         if (abs == s_line) cursor_row = r;
+        if (y + 2 * f->pitch * s_scale <= s_cover) continue;   /* under the HUD, a row clear of it */
 
         st = s_quirks ? s_style[abs % SCROLLBACK] : ST_PLAIN;
 
@@ -1165,6 +1321,14 @@ void term_render(u8 *dst, u32 t)
             u8 col = row[lc].col;
             if (turned && (order[c] & BIDI_MIRROR)) ch = bidi_mirror(ch);
             u8 runes[GLYPH_W];
+            if (abs == s_lit_line && lc >= s_lit_c0 && lc < s_lit_c1) {
+                /* Picked: dark letters on a light block, as everywhere. */
+                int lit = s_copied_at && ms_now() - s_copied_at < 250;
+                term_overlay_fill(dst, (f->x0 + c * f->adv) * s_scale, y, f->adv * s_scale, f->pitch * s_scale, lit ? PAL_GOLD : PAL_CREAM);
+                if (ch != ' ' && ch != 0)
+                    blit_glyph(dst, (f->x0 + c * f->adv) * s_scale, y, ch, PAL_SHADOW);
+                continue;
+            }
             if (ch == ' ' || ch == 0) continue;
 
             /* A frame is never afflicted.  The quirks are there to make
@@ -1244,6 +1408,16 @@ void term_render(u8 *dst, u32 t)
 void term_refresh(void) { s_win_fresh = 1; }
 int  term_pitch(void) { return s_pitch; }
 
+/* The HUD, down over the top y rows of pixels, keeps its own picture
+ * there: the rows of text wholly under it (a row of room left for what
+ * hangs below a letter) are not drawn.  When it covers less, the window is
+ * drawn whole again. */
+void term_cover(int y)
+{
+    if (y < s_cover) s_win_fresh = 1;
+    s_cover = y;
+}
+
 void term_cell_size(int *w, int *h)
 {
     *w = s_face->adv * s_scale;
@@ -1254,6 +1428,20 @@ void term_overlay_fill(u8 *dst, int px, int py, int w, int h, u8 colour)
 {
     if (px < 0 || py < 0 || w <= 0 || h <= 0 || px + w > s_vw || py + h > s_vh) return;
     fill_rect(dst, px, py, w, h, colour);
+}
+
+/* A letter of the large face (five by eight), one pixel a pixel whatever
+ * the screen: for the HUD's window on the processor, where much has to fit
+ * in little and still be read.  Its cell is six by nine. */
+void term_overlay_tiny(u8 *dst, int px, int py, int c, u8 fg)
+{
+    const u8 *g = g_font5x8[glyph_index(c)];
+    int col;
+    if (px < 0 || py < 0 || px + 6 > s_vw || py + 9 > s_vh || c == ' ' || c == 0) return;
+    for (col = 0; col < 5; col++) {                  /* only the pixels that are on */
+        u8 bits = g[col], *q = dst + py * s_pitch + px + col;
+        for (; bits; bits >>= 1, q += s_pitch) if (bits & 1) *q = fg;
+    }
 }
 
 void term_overlay_cell(u8 *dst, int px, int py, int c, u8 fg, u8 bg)

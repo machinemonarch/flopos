@@ -32,17 +32,22 @@ void time_init(void)
 
 /* The tripwire: a known number far down the stack, well below anything
  * the stack should ever reach (it starts at 0x8F000 and grows down; this
- * is 108 KB lower, just above the disk's and the video BIOS's buffers).
+ * is 104 KB lower, just above the disk's and the video BIOS's buffers).
  * If it ever changes, something has run wild, and it is better to stop
  * and say so than to carry on over damaged memory.  It prevents nothing;
  * it makes the damage visible. */
-#define TRIPWIRE   ((volatile u32 *)0x00074000)
+#define TRIPWIRE   ((volatile u32 *)0x00075000)
 #define TRIP_VALUE 0x57A7CA75u
 static int s_trip_set;
+u32 g_fill_cycles, g_conv_cycles;   /* and the pitch converter's (audio.c) */
+u32 g_fill_cycles_unused;                       /* the card's fill, counted for the wire's [player] line */
+
+static volatile u32 s_irq_tsc;           /* the cycle counter when the timer last interrupted */
 
 void timer_irq(void)
 {
     static u32 sub;
+    if (g_cpu_mhz) s_irq_tsc = tsc32();  /* the referee's evidence (clock_watch) */
     net_tick();
     snd_key();                           /* gibson: at once, not on the next tick */
     if (++sub < IRQ_HZ / TICK_HZ) return;
@@ -62,7 +67,12 @@ void timer_irq(void)
         __asm__ volatile ("ud2");        /* stop, by way of the crash screen */
     }
     snd_tick();
-    audio_tick();
+    fdc_tick();
+    {
+        u32 c0 = g_cpu_mhz ? tsc32() : 0;
+        audio_tick();
+        if (g_cpu_mhz) g_fill_cycles += tsc32() - c0;
+    }
 }
 
 void clock_watch(void);
@@ -84,10 +94,16 @@ void idle_wait(void)
  * waits.  It only referees when interrupts are meant to be on: with them
  * off -- inside an interrupt handler, or on the way through the BIOS --
  * the tick is supposed to be standing still. */
+#if defined(FLOPOS_AB) || defined(FLOPOS_TEST)
+static u32 s_watch_from;                 /* who asked last: said with a restart */
+#endif
 u32 ms_now(void)
 {
     u32 f;
     __asm__ __volatile__("pushfl; popl %0" : "=r"(f));
+#if defined(FLOPOS_AB) || defined(FLOPOS_TEST)
+    s_watch_from = (u32)__builtin_return_address(0);
+#endif
     if (f & 0x200) clock_watch();
     return g_ticks << 2;
 }
@@ -98,12 +114,19 @@ u32 ms_now(void)
  * message, but every delay, every frame and every timeout waiting forever
  * for a tick that was never coming.  The cycle counter keeps running no
  * matter what the interrupt controllers are doing, so it is the referee:
- * if it says a tick is long overdue, the timer is restarted rather than
- * believed.
- */
-static u32 s_seen_ticks, s_seen_tsc;
+ * if it says the timer has not interrupted for a tenth of a second while
+ * interrupts were on, the timer is restarted rather than believed.
+ *
+ * Judged by the interrupt, not by the tick.  The tick is every fourth
+ * interrupt, and time with interrupts held off (by our own code, or by the
+ * laptop's BIOS behind our back) is lost, not owed: when interrupts come
+ * on again, only one is waiting, however long it was.  So after any
+ * stretch of a tenth of a second with them off, the tick had stood still
+ * that long and, three times in four, still did after the one interrupt:
+ * a running timer was "restarted", the keys typed meanwhile thrown away,
+ * several times a second while the laptop brought the network card up or
+ * did a secure handshake with music playing. */
 static u32 s_restarts;
-
 u32 clock_restarts(void) { return s_restarts; }
 
 /* Time the BIOS had the machine, which our tick never saw. */
@@ -113,10 +136,12 @@ void clock_credit_cycles(u32 cycles)
     g_ticks += cycles / (g_cpu_mhz * (1000000u / TICK_HZ));
 }
 
+/* After the BIOS had the machine: the controllers were set up afresh,
+ * which forgets an interrupt already waiting, and the next comes within a
+ * millisecond -- from now, not from before the call. */
 void clock_rebase(void)
 {
-    s_seen_ticks = g_ticks;
-    if (g_cpu_mhz) s_seen_tsc = tsc32();
+    if (g_cpu_mhz) s_irq_tsc = tsc32();
 }
 
 /* Put the timer and the interrupt controllers back the way the kernel
@@ -125,6 +150,13 @@ void clock_rebase(void)
 void clock_restart(void)
 {
     u32 f = irq_save();
+#if defined(FLOPOS_AB) || defined(FLOPOS_TEST)
+    u8 isr, irr, imr;
+    u32 gap = g_cpu_mhz ? (tsc32() - s_irq_tsc) / (g_cpu_mhz * 1000u) : 0;
+    outb(0x20, 0x0B); isr = inb(0x20);   /* in service */
+    outb(0x20, 0x0A); irr = inb(0x20);   /* asked for */
+    imr = inb(0x21);
+#endif
 
     pic_to_kernel();
     time_init();
@@ -135,38 +167,43 @@ void clock_restart(void)
     irq_restore(f);
 
     serial_print("[clock] the timer had stopped; it has been restarted\n");
+#if defined(FLOPOS_AB) || defined(FLOPOS_TEST)
+    serial_printf("[clock] no timer interrupt for %u ms; in service %x, asked %x, masked %x, depth %d, from %x\n",
+                  gap, isr, irr, imr, g_irq_depth, s_watch_from);
+#endif
 }
 
-/* Called from the main loop and from anything that waits.  A tick is due
- * every 4ms; a hundred milliseconds of cycles with none means the timer
- * has stopped, not that it is running late. */
-/* With interrupts held off while it looks, because the sound card's
- * refill (audio.c) calls this too, from inside the timer's interrupt: if
- * that came between reading the cycle counter and comparing it, "now" was
- * older than "last seen", the difference wrapped round to hours, and a
- * healthy timer was restarted for nothing -- two or three times a second,
- * with the keyboard's buffer emptied each time. */
+/* Called from anything that asks the time, only while interrupts are on.
+ * The timer interrupts every millisecond; a hundred milliseconds of cycles
+ * with none means it has stopped, not that it is running late.  The two
+ * are read with interrupts held off, so nothing comes between them (the
+ * sound's refill asks the time from inside the timer's own interrupt); a
+ * stale answer is asked again with interrupts let in first, because a
+ * pause by the BIOS in the middle (its own time, taken behind our back)
+ * leaves the timer's interrupt waiting, and it is taken then. */
 void clock_watch(void)
 {
-    u32 now, f;
-    int stopped = 0;
+    u32 lim, last, now;
+    int look;
 
     if (!g_cpu_mhz) return;
-    f = irq_save();
-    now = tsc32();
-    if (g_ticks != s_seen_ticks) {
-        s_seen_ticks = g_ticks;
-        s_seen_tsc = now;
-    } else if ((s32)(now - s_seen_tsc) > (s32)(g_cpu_mhz * 100000u))
-        stopped = 1;
-    irq_restore(f);
-    if (stopped) clock_restart();
+    lim = g_cpu_mhz * 100000u;
+    for (look = 0; look < 2; look++) {
+        u32 f = irq_save();              /* the two read together; interrupts let in between looks */
+        last = s_irq_tsc;
+        now = tsc32();
+        if (!last) s_irq_tsc = last = now;        /* the counter only just measured */
+        irq_restore(f);
+        if (now - last <= lim) return;
+    }
+    clock_restart();
 }
 
 /* Waits on the tick, refereed by the cycle counter.  If the tick has not
  * arrived when the counter says the whole wait is over and then some, the
- * timer is restarted and the wait ends anyway: a delay that is a little
- * long is a nuisance, and one that never ends is the whole machine. */
+ * wait ends anyway, and the referee says whether the timer stopped: a
+ * delay that is a little long is a nuisance, and one that never ends is
+ * the whole machine. */
 /* For waits on hardware, which may run inside an interrupt, where the
  * tick stands still: whether `us` microseconds have passed since `start`
  * (tsc32()), by the cycle counter.  On a processor without one, by the
@@ -187,10 +224,16 @@ void delay_ms(u32 ms)
         u32 start = tsc32();
         u32 left = ms + 20;
 
+        u32 f;
+
+        __asm__ __volatile__("pushfl; popl %0" : "=r"(f));
         while ((s32)(g_ticks - target) < 0) {
             if (tsc32() - start >= per_ms) {
                 start += per_ms;
-                if (!--left) { clock_restart(); return; }
+                /* Over by the cycle counter.  With interrupts off the tick
+                 * could not come; with them on it may have lost time, which
+                 * is not a stop: the referee decides. */
+                if (!--left) { if (f & 0x200) clock_watch(); return; }
             }
         }
         return;

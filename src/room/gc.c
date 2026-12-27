@@ -234,11 +234,12 @@ static void drain(void)
 }
 
 int g_gc_stress;                         /* tests: sweep at every chance, and spoil what is freed */
+u32 g_gc_every;                          /* bytes handed out between sweeps; 0: a quarter of the heap */
 
 void gc_maybe(Vm *vm)
 {
     u32 total = gc_total();
-    if (g_gc_stress || s_since > total / 4 || s_live > total - total / 4) gc_collect(vm);
+    if (g_gc_stress || s_since > (g_gc_every ? g_gc_every : total / 4) || s_live > total - total / 4) gc_collect(vm);
 }
 
 void gc_collect(Vm *vm)

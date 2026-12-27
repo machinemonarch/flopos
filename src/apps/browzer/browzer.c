@@ -47,7 +47,6 @@ static char      s_pool[PAGE_POOL];
 static u16       s_link_field[PAGE_LINKS + 1];
 static u16       s_link_node[PAGE_LINKS + 1];   /* link -> element in the page's tree */
 static PageOption s_opts[PAGE_OPTIONS];
-static u8        s_body[PAGE_POOL * 3];  /* a form, ready to send          */
 static int  s_ready;
 static int  s_typing = -1;               /* the field being typed into     */
 static int  s_choosing = -1, s_chose_was;   /* a list being chosen from   */
@@ -66,7 +65,9 @@ static int  s_choosing = -1, s_chose_was;   /* a list being chosen from   */
  *   the player screen shows the station and what it says is on, and esc
  *   stops it.  The bytes come into a buffer of up to a megabyte, and
  *   playing starts once about three seconds are in hand.  A station that
- *   hangs up is called again.
+ *   hangs up is called again.  An .m4a too big to keep with its index
+ *   after the sound is asked for in two parts (late_index): the index
+ *   from the end, then the sound.
  *
  * The decoding is not done here in browzer's own time.  feed() is handed
  * to the system, whose timer calls it at interrupt time whenever the
@@ -78,19 +79,30 @@ static int  s_choosing = -1, s_chose_was;   /* a list being chosen from   */
  * (feed() can interrupt browzer; browzer never interrupts feed().) */
 #define DL_MAX (2u << 20)
 #define ST_MAX (1u << 20)
+static u32  s_big_len;                   /* the size a file too big to keep said it had */
 static u8   s_dl[DL_MAX];                /* a whole file, or a stream's bytes */
 static u32  s_dl_len;
-enum { DL_NONE, DL_COMING, DL_CAME, DL_BROKE, DL_BIG, DL_STREAM, DL_STREAM_END, DL_UNPLAYABLE, DL_NOCARD };
+/* A whole file's home: s_dl, or, for a song or a recording past 2 MB,
+ * memory borrowed from the system (file_more) until the music stops. */
+static u8  *s_file = s_dl;
+static u32  s_file_cap = DL_MAX;         /* how much it holds               */
+static int  s_big_why;                   /* why a file was too big: 0 its size, 2 a big song playing */
+enum { DL_NONE, DL_COMING, DL_CAME, DL_BROKE, DL_BIG, DL_STREAM, DL_STREAM_END, DL_UNPLAYABLE, DL_NOCARD, DL_LATE };
+static int  s_late;                      /* an .m4a in two parts: 1 its index coming, 2 its sound */
+static u32  s_late_at, s_late_from;      /* where its index begins, and its sound */
 static int  s_dl_state;
 static int  s_esc;                       /* esc stopped a stream            */
 static char s_dl_type[48], s_dl_url[URL_MAX], s_station[96], s_now[200], s_title[64];
+static char s_link_words[96], s_heard_as[96];  /* the link followed, and what it said, for a stream */
+static int  s_following;                  /* a link's words still go with what loads */
 static int  s_music;                     /* 0 quiet, 1 playing, 2 the end is queued */
 static int  s_src;                       /* 1 a song, 2 a recording         */
 static int  s_rate;                      /* the card's                      */
 static u32  s_written;                   /* samples given to the card       */
 static Decoder   s_dec;
 static AudioIn   s_in;
-static Resampler s_rs;
+static Resampler s_rs, s_rs2;           /* the second: the right, in stereo */
+static int  s_bpf = 1;                   /* bytes a sample to the card: 2 in stereo */
 static u32  s_metaint, s_meta_count;     /* radio: song titles in the stream */
 static int  s_meta_len, s_meta_got;
 static char s_meta[512];
@@ -104,6 +116,25 @@ static int  s_answered;                  /* a server answered with sound    */
 static volatile int s_feeding_ok;        /* a decoder is ready for feed()   */
 static volatile u32 s_ran_dry;           /* times the sound ran out mid-stream */
 static volatile u32 s_cushion_x = 1;     /* cushions of three seconds to gather */
+/* The stream's real rate, for those that do not say theirs (FLAC): feed()
+ * counts the bytes the decoder took and the samples it gave, the last
+ * twenty seconds or so, and keeps the rate they make in s_seen_kbps. */
+static volatile u32 s_ate, s_made, s_seen_kbps;
+static u32  s_net_at, s_net_got, s_net_kbps;   /* what the network brings, lately */
+static int  s_net_full;                  /* the buffer filled: browzer, not the network, held it back */
+
+/* The memory borrowed for a big file goes back, wiped by the system. */
+static void file_home(void)
+{
+    char t[56];
+    u32 t0;
+    if (s_file == s_dl) return;
+    t0 = A->ms();
+    s_file = s_dl; s_file_cap = DL_MAX;
+    A->more(0);
+    fmt_str(t, sizeof t, "[browzer] gave it back, wiped in %u ms\n", A->ms() - t0);
+    A->wire(t);
+}
 
 static void music_stop(void)
 {
@@ -113,20 +144,43 @@ static void music_stop(void)
     s_music = 0;
     s_feeding_ok = 0;
     s_lock = 0;
+    file_home();                         /* a big song's memory: nothing plays from it now */
+}
+
+/* script.c asks before it opens the script room, whose memory a big song
+ * may be playing from: the music is never stopped for a page's scripts. */
+int media_room_free(void)
+{
+    if (s_file != s_dl && s_music) return 0;
+    file_home();
+    return 1;
 }
 
 static u32 heard_seconds(void)
 {
-    u32 behind = (u32)A->audio_queued() + 16384;
-    return s_rate ? (s_written > behind ? s_written - behind : 0) / (u32)s_rate : 0;
+    u32 behind = (u32)A->audio_queued() + AUDIO_LOOP;
+    return s_rate ? (s_written > behind ? s_written - behind : 0) / ((u32)s_rate * (u32)s_bpf) : 0;
+}
+
+/* The recording's rate, kbps: what it says; else what it has been
+ * seen to take, once a second of it has played; else, for FLAC, its
+ * samples as they would be uncompressed (16 bits: more than it ever is),
+ * and 128 for any other. */
+static u32 stream_kbps(void)
+{
+    if (s_dec.kbps > 8) return (u32)s_dec.kbps;
+    if (s_seen_kbps) return s_seen_kbps;
+    if (s_dec.kind && s_dec.kind[0] == 'F') return (u32)s_dec.rate * (u32)s_dec.channels * 16 / 1000;
+    return 128;
 }
 
 /* How much of the recording to have in hand, in bytes, before playing:
- * three seconds at what it says its rate is, times x. */
+ * three seconds at its rate, times x.  One that does not say its rate
+ * may have twice the room: stream_take always leaves that much. */
 static u32 cushion(u32 x)
 {
-    u32 kbps = s_dec.kbps > 8 ? (u32)s_dec.kbps : 128, c = kbps * 375 * x;
-    return c > ST_MAX / 4 ? ST_MAX / 4 : c;
+    u32 c = stream_kbps() * 375 * x, most = s_dec.kbps > 8 ? ST_MAX / 4 : ST_MAX / 2;
+    return c > most ? most : c;
 }
 
 /* The refill, at interrupt time (see above): decode into the card's queue
@@ -157,10 +211,17 @@ static void feed(void)
     }
     /* The resampler makes up to in * card rate / recording rate + 2: ask
      * for no more than out has room for, however slow the recording. */
-    want = (int)((sizeof out - 4) * (u32)s_dec.rate / (u32)s_rate);
+    want = (int)((sizeof out / (u32)s_bpf - 4) * (u32)s_dec.rate / (u32)s_rate) * s_bpf;
     if (want > 1152) want = 1152;
     while (A->audio_space() >= (int)sizeof out && A->ms() - t0 < 4) {
+        u32 at = s_in.base + s_in.pos;
         int n = s_dec.decode(&s_dec, &s_in, pcm, want), k;
+        if (n > 0) {                     /* its rate, as seen (see s_ate) */
+            s_ate += s_in.base + s_in.pos - at;
+            s_made += (u32)n / (u32)s_bpf;
+            if (s_made && s_made >= (u32)s_dec.rate) s_seen_kbps = s_ate / 125 * (u32)s_dec.rate / s_made + 1;
+            if (s_made >= 20u * (u32)s_dec.rate) { s_ate >>= 1; s_made >>= 1; }
+        }
         if (n == AUDIO_MORE) {
             /* Nothing more yet.  If the card has run out as well, the
              * network has fallen behind: gather a cushion again, twice
@@ -173,18 +234,33 @@ static void feed(void)
             return;
         }
         if (n <= 0) { s_music = 2; return; }
-        k = rs_run(&s_rs, pcm, n, out);
+        if (s_bpf == 2) {                /* stereo: each side resampled, then by turns again */
+            static s16 side[2][576];
+            static u8 o2[2][1700];
+            int i, kr;
+            for (i = 0; i < n / 2; i++) { side[0][i] = pcm[2 * i]; side[1][i] = pcm[2 * i + 1]; }
+            k = rs_run(&s_rs, side[0], n / 2, o2[0]);
+            kr = rs_run(&s_rs2, side[1], n / 2, o2[1]);
+            if (kr < k) k = kr;
+            for (i = 0; i < k; i++) { out[2 * i] = o2[0][i]; out[2 * i + 1] = o2[1][i]; }
+            k *= 2;
+        } else k = rs_run(&s_rs, pcm, n, out);
         A->audio_write(out, k);
         s_written += (u32)k;
     }
 }
 
 /* Called whenever browzer waits: once a song or recording has ended and
- * the last of it has played, the card is closed. */
+ * the last of it has played, the card is closed.  The queue runs dry
+ * while the card's own loop (AUDIO_LOOP) still has the last of it to play:
+ * that much later. */
 static void music_feed(void)
 {
-    if (s_music == 2 && A->audio_queued() == 0) music_stop();
+    static u32 s_dry_at;
+    if (s_music != 2 || A->audio_queued()) { s_dry_at = A->ms(); return; }
+    if (A->ms() - s_dry_at > AUDIO_LOOP * 1000u / ((u32)(s_rate ? s_rate : 22050) * (u32)s_bpf) + 150) music_stop();
 }
+
 
 /* ", 128 kbps", or nothing when the recording does not say. */
 static const char *kbps_text(void)
@@ -200,11 +276,19 @@ static const char *kbps_text(void)
 static int music_start(int src, int rate_in)
 {
     s_lock = 1;
+    /* A recording in two channels, from a decoder that can keep them
+     * apart, on a card that plays stereo: in stereo. */
+    s_bpf = 1;
+    if (src == 2) s_dec.stereo = 0;
+    if (src == 2 && s_dec.can_stereo && s_dec.channels == 2 && A->audio_stereo(1)) {
+        s_bpf = 2; s_dec.stereo = 1;
+        A->wire("[browzer] in stereo\n");
+    }
     s_rate = A->audio_open(22050);
-    if (!s_rate) { s_lock = 0; return 0; }
+    if (!s_rate) { s_lock = 0; s_bpf = 1; return 0; }
     s_src = src;
     s_written = 0;
-    if (src == 2) rs_init(&s_rs, rate_in, s_rate);
+    if (src == 2) { rs_init(&s_rs, rate_in, s_rate); rs_init(&s_rs2, rate_in, s_rate); }
     s_rate_in = rate_in;
     s_music = 1;
     s_feeding_ok = src == 2;
@@ -225,6 +309,23 @@ static int ends_with(const char *u, const char *ext)
         if (c != ext[i]) return 0;
     }
     return 1;
+}
+
+/* A song's name for the music player, which knows a song by its ending:
+ * the address's last part, with .xm (or whichever) if it has none. */
+static const char *song_name(const char *name, const char *kind)
+{
+    static char t[80];
+    int i, n = 0;
+    char e[8];
+    e[0] = '.';
+    for (i = 0; kind[i] && i < 6; i++) e[i + 1] = (char)(kind[i] >= 'A' && kind[i] <= 'Z' ? kind[i] + 32 : kind[i]);
+    e[i + 1] = 0;
+    if (ends_with(name, e)) return name;
+    for (i = 0; name[i] && n < 64; i++) t[n++] = name[i];
+    for (i = 0; e[i]; i++) t[n++] = e[i];
+    t[n] = 0;
+    return t;
 }
 
 static int type_is(const char *t, const char *p)
@@ -253,14 +354,33 @@ static int is_playlist(void)
 static u32  s_seg_len;
 static int  s_hls, s_seg_whole;
 
+/* The stream's own connection, kept when it starts: while it plays, the
+ * padlock and c are about it, not the page under it.  c shows a box over
+ * whatever is on screen; the next key closes it, and nothing stops. */
+static ConnInfo s_st_conn;
+static int s_cert_shown;
+static void cert_show(void);
+
+/* The pictures may use s_dl while no sound does (pic.c). */
+static int pics_room(void)
+{
+    return !s_music && s_dl_state != DL_STREAM && s_dl_state != DL_COMING && s_dl_state != DL_LATE;
+}
+
 static int media_start(const char *ctype, const char *url, u32 length, u32 metaint, const char *station)
 {
-    int i, audio;
+    int i, audio, keep;
+    if (!s_redial || !s_st_conn.secure) A->conn_info(&s_st_conn);
     if (s_hls) { s_seg_len = 0; return 1; }     /* an HLS piece: whole, into s_seg */
+    pic_lose();                          /* the pictures were in its memory */
     /* Its memory is about to be used -- except when a station is called
      * again, when what is still queued plays on while it answers. */
     if (!s_redial) { music_stop(); s_redials = 0; }
     s_lock = 1;
+    /* A station called again while what it sent before still plays: that
+     * is kept, and the new bytes go on after it, into the same decoder,
+     * which finds its footing again where they begin. */
+    keep = s_redial && s_music == 1 && s_feeding_ok && s_dec.decode && s_in.len > s_in.pos;
     s_feeding_ok = 0;                    /* until the new stream's decoder is ready */
     for (i = 0; ctype[i] && i < (int)sizeof s_dl_type - 1; i++) s_dl_type[i] = ctype[i];
     s_dl_type[i] = 0;
@@ -270,15 +390,39 @@ static int media_start(const char *ctype, const char *url, u32 length, u32 metai
     s_station[i] = 0;
     s_now[0] = 0;
     s_title[0] = 0;
+    if (!s_redial) {
+        for (i = 0; s_following && s_link_words[i] && i < (int)sizeof s_heard_as - 1; i++) s_heard_as[i] = s_link_words[i];
+        s_heard_as[s_following ? i : 0] = 0;
+    }
     s_dl_len = 0;
     s_esc = 0;
     audio = type_is(ctype, "audio/") || type_is(ctype, "application/ogg");
     if (audio && !is_playlist()) s_answered = 1;
-    if (!is_playlist() && audio && (metaint || !length || length > DL_MAX)) {
+    if (s_late && !web_ranges) {         /* not the part asked for: none of it */
+        s_dl_state = DL_BIG;
+        s_lock = 0;
+        return 1;
+    }
+    if (s_late == 1) {                   /* the index, into the stream's half */
+        s_dl_state = length > ST_MAX ? DL_BIG : DL_COMING;
+        s_lock = 0;
+        return 1;
+    }
+    if (s_late || (!is_playlist() && audio && (metaint || !length || length > DL_MAX))) {
         s_dl_state = DL_STREAM;
         s_metaint = metaint; s_meta_count = metaint; s_meta_len = -1;
-        s_in.buf = s_dl; s_in.len = 0; s_in.pos = 0; s_in.done = 0;
-        s_dec.decode = 0;
+        if (keep) {                      /* the unread part to the front */
+            u32 left = s_in.len - s_in.pos;
+            memmove(s_dl, s_dl + s_in.pos, left);
+            s_in.base += s_in.pos;
+            s_in.len = left; s_in.pos = 0; s_in.done = 0; s_in.hunt = 0;
+            s_feeding_ok = 1;
+        } else {
+            s_in.buf = s_dl; s_in.len = 0; s_in.pos = 0; s_in.done = 0; s_in.base = s_late ? s_late_from : 0; s_in.hunt = 0;
+            if (!s_late) s_dec.decode = 0;   /* the second part: the index already read */
+        }
+        if (!s_redial && !s_late) { s_ate = s_made = s_seen_kbps = 0; s_net_kbps = 0; }
+        s_net_at = A->ms(); s_net_got = 0; s_net_full = 0;
         mp4_room(s_dl + ST_MAX, DL_MAX - ST_MAX);   /* a long MP4's index: the half a stream leaves free */
         s_drawn = 0;
         s_buffering = 0;
@@ -287,13 +431,92 @@ static int media_start(const char *ctype, const char *url, u32 length, u32 metai
         s_lock = 0;
         return 2;                        /* a stream: no "loading" counts */
     }
-    s_dl_state = length > DL_MAX ? DL_BIG : DL_COMING;
+    /* Over 2 MB: its first bytes come into s_dl as any file's, and say
+     * whether memory is borrowed for the rest (media_bytes, file_more). */
+    s_dl_state = length > APP_MORE_MAX ? DL_BIG : DL_COMING;
+    s_big_len = length;
+    s_big_why = 0;
     mp4_room(0, 0);                      /* a whole file fills s_dl */
     s_lock = 0;
     return 1;
 }
 
 static void draw(void);
+
+/* Does it begin as a song does (.xm, .it, .s3m, .mod: the signs tracker.c
+ * loads by)? */
+static int song_start(const u8 *d, u32 n)
+{
+    static const char xm[] = "Extended Module: ";
+    const u8 *g = d + 1080;
+    u32 i;
+    if (n < 1084) return 0;
+    for (i = 0; xm[i] && d[i] == (u8)xm[i]; i++) { }
+    return !xm[i] || (d[0] == 'I' && d[1] == 'M' && d[2] == 'P' && d[3] == 'M') ||
+           (d[44] == 'S' && d[45] == 'C' && d[46] == 'R' && d[47] == 'M') ||
+           (g[0] == 'M' && g[2] == 'K') || (g[0] == 'F' && g[1] == 'L' && g[2] == 'T') ||
+           (g[1] == 'C' && g[2] == 'H' && g[3] == 'N') || (g[2] == 'C' && g[3] == 'H');
+}
+
+/* A whole file past 2 MB: memory for it is borrowed from the system (more:
+ * the script room's; an idle one is unloaded, as following the link
+ * leaves the page whose scripts it held), a
+ * megabyte beyond need, the bytes it must hold -- if its first bytes are a
+ * song's or a recording's.  Anything else is not kept, as before; nor is
+ * memory taken from scripts at work or from a big song that is playing.
+ * 0: none to be had, and s_big_why says why. */
+#define FILE_HEAD 2048u                  /* enough of a file to tell what it is */
+static int file_more(u32 need)
+{
+    char t[56];
+    u32 want = need + (1u << 20), got, t0;   /* to spare: IT's packed samples unpack into it */
+    s_big_why = 0;
+    if (need > APP_MORE_MAX) return 0;
+    if (want > APP_MORE_MAX) want = APP_MORE_MAX;
+    if (s_file == s_dl) {
+        if (is_playlist()) return 0;
+        s_in.buf = s_dl; s_in.len = s_dl_len; s_in.pos = 0; s_in.done = 0; s_in.base = 0; s_in.hunt = 0;
+        if (!song_start(s_dl, s_dl_len) && !audio_detect(&s_in, &s_dec, s_dl_type)) return 0;
+        fmt_str(s_pg.note, sizeof s_pg.note, "A big file: borrowing %u MB of memory...", (want + 0x80000u) >> 20);
+        s_pg.note_col = C_BUSY;
+        draw();
+    }
+    t0 = A->ms();
+    got = A->more(want);
+    if (got < need) { s_big_why = got == 1 ? 2 : 0; return 0; }
+    fmt_str(t, sizeof t, "[browzer] borrowed %u KB, wiped in %u ms\n", got >> 10, A->ms() - t0);
+    A->wire(t);
+    if (s_file == s_dl) {
+        memcpy((u8 *)APP_MORE_BASE, s_dl, s_dl_len);
+        s_file = (u8 *)APP_MORE_BASE;
+        script_room_gone();              /* an idle room was unloaded: the next page with scripts loads it afresh */
+    }
+    s_file_cap = got;
+    return 1;
+}
+
+/* A name that is only a code -- a long run without spaces, numbers all
+ * through it, or a UUID -- names nothing for a person. */
+static int looks_like_id(const char *t)
+{
+    int n = 0, digits = 0;
+    for (; t[n]; n++) {
+        if (t[n] == ' ') return 0;
+        if (t[n] >= '0' && t[n] <= '9') digits++;
+    }
+    return n >= 8 && digits >= 3;
+}
+
+/* What a stream is called: what it says is on, else its own name, else
+ * the words of the link that led to it, else its address's last part. */
+static const char *stream_name(void)
+{
+    if (s_now[0] && !looks_like_id(s_now)) return s_now;
+    if (s_station[0] && !looks_like_id(s_station)) return s_station;
+    if (s_heard_as[0]) return s_heard_as;
+    if (s_title[0] && !looks_like_id(s_title)) return s_title;
+    return 0;
+}
 
 /* Radio sends what is playing between the audio: every metaint bytes, a
  * length byte, then that many times 16 bytes of StreamTitle='...';. */
@@ -318,8 +541,25 @@ static void meta_done(void)
  * to decode. */
 static u32 in_hand(void)
 {
-    u32 kbps = s_dec.kbps > 8 ? (u32)s_dec.kbps : 128;
-    return (u32)A->audio_queued() / (u32)(s_rate ? s_rate : 22050) + (s_in.len - s_in.pos) / (kbps * 125);
+    return (u32)A->audio_queued() / ((u32)(s_rate ? s_rate : 22050) * (u32)s_bpf) + (s_in.len - s_in.pos) / (stream_kbps() * 125);
+}
+
+/* The bytes as they come, five seconds at a time: what the network
+ * brings, unless the buffer was full meanwhile. */
+static void net_count(u32 n)
+{
+    u32 ms = A->ms() - s_net_at;
+    s_net_got += n;
+    if (ms < 5000) return;
+    if (!s_net_full) s_net_kbps = s_net_got * 8 / ms;
+    s_net_at += ms; s_net_got = 0; s_net_full = 0;
+}
+
+/* The sound ran out, and it comes in slower than it plays -- the network,
+ * or a machine too busy to take it in: so many kbps (0 if neither). */
+static u32 net_short(void)
+{
+    return s_ran_dry && s_net_kbps && s_net_kbps * 20 < stream_kbps() * 19 ? s_net_kbps : 0;
 }
 
 /* The player screen, now and then; and down the serial wire every ten
@@ -328,17 +568,20 @@ static u32 in_hand(void)
 static void stream_draw(void)
 {
     static u32 logged, dry_seen;
-    char t[96];
+    char t[128], k[56];
+    if (s_pg.note_col == C_BUSY) s_pg.note_col = C_DIM;  /* it plays: the getting there is over */
     if (A->ms() - s_drawn > 400) { s_drawn = A->ms(); draw(); }
     if (s_ran_dry != dry_seen) {
         dry_seen = s_ran_dry;
-        fmt_str(t, sizeof t, "[browzer] the sound ran out (%u times); gathering more\n", (u32)dry_seen);
+        k[0] = 0;
+        if (net_short()) fmt_str(k, sizeof k, "; it comes in at %u kbps of the %u it needs", net_short(), stream_kbps());
+        fmt_str(t, sizeof t, "[browzer] the sound ran out (%u times); gathering more%s\n", (u32)dry_seen, k);
         A->wire(t);
     }
     if (s_music == 1 && A->ms() - logged >= 10000) {
         logged = A->ms();
-        fmt_str(t, sizeof t, "[browzer] %u s played, %u s in hand%s\n", heard_seconds(), in_hand(),
-                s_buffering ? ", gathering" : "");
+        fmt_str(t, sizeof t, "[browzer] %u s played, %u s in hand%s; %u kbps, the network %u\n", heard_seconds(), in_hand(),
+                s_buffering ? ", gathering" : "", stream_kbps(), s_net_kbps);
         A->wire(t);
     }
 }
@@ -349,15 +592,30 @@ static int stream_play(void)
         if (!s_dec.decode) {
             int r = audio_detect(&s_in, &s_dec, s_dl_type);
             if (r == AUDIO_MORE && s_in.len < audio_detect_limit(&s_in) && s_in.len < ST_MAX) return 1;
-            if (r != 1) { s_dl_state = DL_UNPLAYABLE; return 0; }
+            if (r != 1) {                /* an MP4 with its index at the end: fetched from there */
+                s_late_at = !r && !s_in.base && s_in.len >= 8 && s_dl[4] == 'f' && s_dl[5] == 't' && s_dl[6] == 'y' && s_dl[7] == 'p' ? mp4_later(&s_late_from) : 0;
+                s_dl_state = s_late_at ? DL_LATE : DL_UNPLAYABLE;
+                return 0;
+            }
         }
-        if (s_music && s_rate_in != s_dec.rate) music_stop();   /* called again, and changed */
+        /* Called again, and changed: its rate, or stereo it can no longer give. */
+        if (s_music && (s_rate_in != s_dec.rate || (s_bpf == 2 && !(s_dec.can_stereo && s_dec.channels == 2))))
+            music_stop();
         s_buffering = 1;
         s_cushion_x = 1;
+        {
+            char t[64];
+            fmt_str(t, sizeof t, "[browzer] gathering %u KB first (%u kbps)\n", cushion(1) >> 10, stream_kbps());
+            A->wire(t);
+        }
         if (!s_music) {
             if (!music_start(2, s_dec.rate)) { s_dl_state = DL_NOCARD; return 0; }
         } else {
+            /* The card plays on: the new decoder in stereo if the card is
+             * (audio_detect set it to mono), and the end no longer queued. */
             s_lock = 1;
+            s_dec.stereo = s_bpf == 2;
+            s_music = 1;
             s_feeding_ok = 1;
             s_lock = 0;
         }
@@ -377,11 +635,13 @@ static int stream_take(const u8 *p, int n)
             s_lock = 1;
             left = s_in.len - s_in.pos;
             memmove(s_dl, s_dl + s_in.pos, left);
-            s_in.len = left; s_in.pos = 0;
+            s_in.base += s_in.pos;
+            s_in.len = left; s_in.pos = 0; s_in.hunt = 0;
             s_lock = 0;
         }
         room = ST_MAX - s_in.len;
         if (!room) {
+            s_net_full = 1;
             if (!stream_play()) return 0;
             if (ui_key() == UK_ESC) { s_esc = 1; return 0; }
             A->pump(0);
@@ -406,6 +666,7 @@ static int media_bytes(const u8 *p, int n)
         return 1;
     }
     if (s_dl_state == DL_STREAM) {
+        net_count((u32)n);
         /* Take the song titles out, if the station puts them in. */
         while (n > 0 && s_metaint) {
             if (s_meta_len >= 0) {                      /* inside a title block */
@@ -431,9 +692,12 @@ static int media_bytes(const u8 *p, int n)
         return 1;
     }
     if (s_dl_state != DL_COMING) return 0;
-    if (s_dl_len + (u32)n > DL_MAX) { s_dl_state = DL_BIG; return 0; }
-    memcpy(s_dl + s_dl_len, p, (u32)n);
+    /* Full: a file that did not say how big it is borrows more as it grows. */
+    if (s_dl_len + (u32)n > (s_late ? ST_MAX : s_file_cap) && (s_late || !file_more(s_dl_len + (u32)n))) { s_dl_state = DL_BIG; return 0; }
+    memcpy(s_file + s_dl_len, p, (u32)n);
     s_dl_len += (u32)n;
+    /* One that said it is over 2 MB: asked for as soon as its first bytes say what it is. */
+    if (s_big_len > DL_MAX && !s_late && s_file == s_dl && s_dl_len >= FILE_HEAD && !file_more(s_big_len)) { s_dl_state = DL_BIG; return 0; }
     music_feed();
     return 1;
 }
@@ -489,16 +753,25 @@ static int s_hls_nvar, s_hls_rank;       /* an HLS station's versions, and which
 static u32 s_hls_bw;                     /* the one playing: what the playlist says it takes */
 static int s_hls_step;                   /* + or - pressed: a better or leaner one wanted */
 static int s_ui_ctrl_ok;                 /* the address is being edited: ctrl keys wanted */
+static int typing_text(void);
+static int s_key_back = -1, s_key_back_mods;   /* a key read while a picture came, kept for the main loop */
 int ui_key(void)
 {
-    int mods, k = A->key(&mods);
+    static int was = -1;
+    int mods, k, t = typing_text();
+    if (s_key_back >= 0) { k = s_key_back; s_key_back = -1; s_ui_mods = s_key_back_mods; return k; }
+    if (t != was) { A->keys_text(t); was = t; }   /* the address, a field, find: text; else commands */
+    k = A->key(&mods);
     s_ui_mods = k >= 0 ? mods : 0;
     if (s_hls_nvar > 1 && !(mods & (M_CTRL | M_ALT)) && (k == '+' || k == '-')) {
         s_hls_step = k == '+' ? 1 : -1;  /* taken up between pieces (hls_play) */
         return -1;
     }
+    if (k >= 0 && s_cert_shown) { s_cert_shown = 0; s_drawn = 0; draw(); return -1; }   /* any key: the box goes */
+    if (k == 'c' && !(mods & (M_CTRL | M_ALT)) && (s_dl_state == DL_STREAM || web_live)) { cert_show(); return -1; }
     if (k >= 0 && (mods & M_CTRL) && (k == 'a' || k == 'A')) return UK_SELALL;
-    if (k >= 0 && (mods & M_CTRL) && !(mods & M_ALT) && s_ui_ctrl_ok) return k;
+    if (k >= 0 && (mods & M_CTRL) && !(mods & M_ALT) && (s_ui_ctrl_ok || s_typing >= 0)) return k;
+    if (k >= 0 && (mods & M_CTRL) && !(mods & M_ALT) && (k == 's' || k == 'S')) return UK_SAVE;
     if (k >= 0 && (mods & (M_CTRL | M_ALT))) return -1;
     return k;
 }
@@ -571,7 +844,7 @@ static int hls_get(const char *url)
     s_seg_len = 0; s_seg_whole = 0;
     s_hls = 1;
     web_quiet = 1;                       /* the status line keeps saying it plays */
-    (void)http_load(url, &s_pg, 0, 0);
+    (void)http_load(url, &s_pg, 0);
     web_quiet = 0;
     s_hls = 0;
     return s_seg_whole && !s_esc;
@@ -845,7 +1118,7 @@ static int hls_break(void)
         if (!hls_wait(50)) return 0;
     }
     s_lock = 1;
-    s_in.len = s_in.pos = 0;
+    s_in.len = s_in.pos = 0; s_in.base = 0; s_in.hunt = 0;
     s_dec.decode = 0;
     s_feeding_ok = 0;
     s_dl_type[0] = 0;
@@ -975,7 +1248,7 @@ static int hls_play(void)
     s_lock = 1;
     s_dl_state = DL_STREAM;
     s_metaint = 0;
-    s_in.buf = s_dl; s_in.len = 0; s_in.pos = 0; s_in.done = 0;
+    s_in.buf = s_dl; s_in.len = 0; s_in.pos = 0; s_in.done = 0; s_in.base = 0; s_in.hunt = 0;
     s_dec.decode = 0;
     s_feeding_ok = 0;
     s_buffering = 0;
@@ -1082,13 +1355,31 @@ static int  s_top;                       /* first page line shown          */
 static int  s_sel;                       /* selected link, 0 for none      */
 static char s_hist[HISTORY][PAGE_HREF_MAX + 16];
 static int  s_hist_n;
+
+/* ---- tabs -------------------------------------------------------------------
+ * Several pages open at once.  The one in front is browzer's page as
+ * always; the others wait in the tab store (outside the app, A->tabs_*):
+ * each its page's bytes as they came (store number slot*2) and a note of
+ * the rest -- where it was, what it was scrolled to, its history, its
+ * certificate (slot*2+1).  Coming to the front, a tab's page is drawn
+ * again from those bytes: no network, and no scripts run again.  A page
+ * the store could not keep whole is fetched again instead. */
+#define TABS 6
+static int  s_ntab = 1, s_cur;           /* how many; which is in front    */
+static int  s_slot[TABS] = { 0, 1, 2, 3, 4, 5 };   /* each one's place in the store */
+static char s_ttl[TABS][32];             /* their titles, for the strip    */
+static int  s_tabmode, s_tabpick;        /* Shift-T: picking one           */
+static u32  s_raw_len;                   /* the front page as it came      */
+static int  s_raw_ok, s_raw_html;
+static int  s_posted;                    /* the page came from a form sent (POST) */
+static Url  s_jurl;
+static void copy_s(char *d, const char *s, int cap) { int i; for (i = 0; s[i] && i < cap - 1; i++) d[i] = s[i]; d[i] = 0; }
 static int  s_editing;
 static char s_edit[PAGE_HREF_MAX];
 static int  s_edit_len, s_edit_cur;     /* its length, and the caret */
 static int  s_edit_anc = -1;             /* where a selection started, or -1 */
-static char s_clip[PAGE_HREF_MAX];       /* ctrl-c and ctrl-x keep it here, for ctrl-v */
-static int  s_clip_len;
 static int  s_leave_armed;               /* asked whether to leave          */
+static int  s_hush;                      /* esc: the page starts nothing by itself */
 static int  s_send_armed, s_send_ok;     /* asked whether to send a form in the clear: its field + 1 */
 
 /* Finding on the page, as less does it: / and a few letters, then n for
@@ -1096,6 +1387,7 @@ static int  s_send_armed, s_send_ok;     /* asked whether to send a form in the 
  * shows them, big and small alike; a match stays within one line. */
 #define FIND_MAX 60
 static int  s_finding;                   /* typing what to find             */
+static int typing_text(void) { return s_editing || s_finding || s_typing >= 0 || save_typing(); }
 static int  s_find[FIND_MAX], s_find_len;    /* what is being typed         */
 static int  s_look[FIND_MAX], s_look_len;    /* what was last looked for    */
 static int  s_hit_line = -1, s_hit_col;  /* the match shown, or -1          */
@@ -1155,6 +1447,53 @@ static void put_text_clipped(int x, int y, const char *t, u8 fg, u8 bg, int maxx
     }
 }
 
+/* Which connection the padlock and c speak for: the stream while one
+ * plays, else the page. */
+static const ConnInfo *conn_shown(int *secure, int *checked)
+{
+    if (s_dl_state == DL_STREAM) { *secure = s_st_conn.secure; *checked = s_st_conn.checked; return &s_st_conn; }
+    if (web_live) { *secure = web_live_conn.secure; *checked = web_live_conn.checked; return &web_live_conn; }   /* one still loading */
+    *secure = s_pg.secure; *checked = s_pg.checked;
+    return &s_pg.conn;
+}
+
+/* The certificate, in a box over the middle of the screen. */
+static void cert_box(u8 pp)
+{
+    int sec, chk, bw, x0, y0, x, y, i, n = 3, rows;
+    const ConnInfo *c = conn_shown(&sec, &chk);
+    const char *stands = chk ? web_stand(c) : "";
+    char l[7][120];
+    if (chk) {
+        fmt_str(l[0], sizeof l[0], "%s", c->site[0] ? c->site : "This site");
+        fmt_str(l[1], sizeof l[1], "Proved: %s vouches that it is who it says.", c->who);
+        fmt_str(l[2], sizeof l[2], "Certificate: %s, valid %s to %s.", c->key, c->from, c->until);
+        if (stands[0]) fmt_str(l[n++], sizeof l[0], "Whether it still stands: %s.", stands);
+    } else {
+        fmt_str(l[0], sizeof l[0], "NOT checked");
+        fmt_str(l[1], sizeof l[1], "Encrypted, but nobody proved who is at the other end.");
+        fmt_str(l[2], sizeof l[2], "It could be anybody.");
+    }
+    if (c->version >= 10) fmt_str(l[n++], sizeof l[0], "Connection: TLS 1.%u, %s.", (u32)(c->version - 10), c->cipher);
+    else fmt_str(l[n++], sizeof l[0], "Connection: %s.", c->cipher);
+    fmt_str(l[n++], sizeof l[0], "Keys agreed by %s.", c->kex);
+    rows = n + 4;                        /* the frame, a gap, the lines, "any key closes" */
+    bw = s_w - 8 < 66 ? s_w - 8 : 66;
+    x0 = (s_w - bw) / 2; y0 = (s_h - rows) / 2;
+    for (y = 0; y < rows; y++)
+        for (x = 0; x < bw; x++) {
+            int ch = ' ';
+            if (y == 0) ch = x == 0 ? FR_TL : x == bw - 1 ? FR_TR : FR_H;
+            else if (y == rows - 1) ch = x == 0 ? FR_BL : x == bw - 1 ? FR_BR : FR_H;
+            else if (x == 0 || x == bw - 1) ch = FR_V;
+            term_win_put(x0 + x, y0 + y, ch, C_GREY, pp);
+        }
+    term_win_text(x0 + 2, y0, " certificate ", C_DIM, pp);
+    put_text_clipped(x0 + 2, y0 + 2, l[0], chk ? A_ON : A_RED, pp, x0 + bw - 2);
+    for (i = 1; i < n; i++) put_text_clipped(x0 + 2, y0 + 2 + i, l[i], C_TEXT, pp, x0 + bw - 2);
+    put_text_clipped(x0 + bw - 2 - 14, y0 + rows - 2, "any key closes", C_DIM, pp, x0 + bw - 2);
+}
+
 static void draw(void)
 {
     char line[96];
@@ -1172,7 +1511,7 @@ static void draw(void)
         u32 t = heard_seconds();
         int ml = 0;
         const char *what = s_src == 1 ? (tracker_title()[0] ? tracker_title() : "a song")
-                         : s_now[0] ? s_now : s_station[0] ? s_station : s_title[0] ? s_title : s_dec.kind;
+                         : stream_name() ? stream_name() : s_dec.kind;
         const char *q;
         web_show_text(w, sizeof w, what);
         fmt_str(m, sizeof m, " playing %s %u:%02u ", w, t / 60, t % 60);
@@ -1181,14 +1520,29 @@ static void draw(void)
     }
 
     /* The name, with the z in banana. */
+    /* The rest in the ice of its frame: cyan, fixed (the frame's own
+     * loop passes through black, which would swallow a letter). */
     term_win_put(2, 0, ' ', C_GREY, pp);
-    term_win_text(3, 0, "brow", C_BRIGHT, pp);
-    term_win_put(7, 0, 'z', PAL_BANANA + 6, pp);
-    term_win_text(8, 0, "er", C_BRIGHT, pp);
-    x = term_win_text(11, 0, A->os_version(), C_DIM, pp);   /* which FLOPOS it came with */
-    term_win_put(10, 0, ' ', C_GREY, pp);
+    for (x = 0; x < 7; x++)
+        term_win_put(3 + x, 0, "browzer"[x], x == 4 ? PAL_BANANA + 6 : A_CYAN, pp);
+    x = 10;
     term_win_put(x++, 0, ' ', C_GREY, pp);
-    if (s_pg.title[0]) {
+    if (s_tabmode || s_ntab > 1) {               /* the tabs, the front one bright */
+        int t, room = (play_x - 2 - x) / (s_ntab + 1) - 1;
+        if (room > 24) room = 24;
+        copy_s(s_ttl[s_cur], s_pg.title[0] ? s_pg.title : s_pg.url, sizeof s_ttl[0]);
+        for (t = 0; t <= s_ntab && x < play_x - 4; t++) {
+            const char *n = t < s_ntab ? s_ttl[t] : "+ new";
+            int on = s_tabmode && t == s_tabpick, c, k = 0;
+            u8 bg = on ? WIN_HILITE : pp, fg = t == s_cur ? C_BRIGHT : C_DIM;
+            term_win_put(x++, 0, FR_H, C_GREY, pp);
+            term_win_put(x++, 0, ' ', fg, bg);
+            if (t < s_ntab) { term_win_put(x++, 0, '1' + t, on ? C_ACCENT : fg, bg); term_win_put(x++, 0, ' ', fg, bg); }
+            if (!n[0]) n = "new tab";
+            while (k < room && x < play_x - 3 && (c = a_ch_next(&n)) != 0) { term_win_put(x++, 0, c, fg, bg); k++; }
+            term_win_put(x++, 0, ' ', fg, bg);
+        }
+    } else if (s_pg.title[0]) {
         term_win_put(x++, 0, FR_H, C_GREY, pp);
         term_win_put(x++, 0, ' ', C_GREY, pp);
         { const char *t = s_pg.title; int c;
@@ -1216,42 +1570,58 @@ static void draw(void)
                                 i == s_edit_cur ? AT_UNDERLINE : 0);
         }
     } else {
-        term_win_text(2, 1, s_pg.secure ? "*" : ">", s_pg.secure ? C_ACCENT : C_DIM, pp);
-        put_text_clipped(4, 1, s_pg.url, C_TEXT, pp, s_w - 2);
+        /* A padlock: shut and green when the site proved who it is, open
+         * and red when it is encrypted but unproved.  Its TLS at the end. */
+        char tv[16];
+        int sec, chk;
+        const ConnInfo *cn = conn_shown(&sec, &chk);
+        tv[0] = 0;
+        if (sec && cn->version >= 10)
+            fmt_str(tv, sizeof tv, "(TLS 1.%u)", (u32)(cn->version - 10));
+        term_win_put(2, 1, !sec ? '>' : chk ? 0xE000 : 0xE001,   /* the padlocks */
+                     !sec ? C_DIM : chk ? A_ON : A_RED, pp);
+        put_text_clipped(4, 1, s_pg.url, C_TEXT, pp, s_w - 2 - (tv[0] ? 11 : 0));
+        if (tv[0]) term_win_text(s_w - 11, 1, tv, C_DIM, pp);
     }
 
     /* Rules above and below the page, joined to the frame. */
     for (x = 1; x < s_w - 1; x++) {
         term_win_put(x, 2, FR_H, C_GREY, pp);
-        term_win_put(x, s_h - 3, FR_H, C_GREY, pp);
+        term_win_put(x, s_h - 4, FR_H, C_GREY, pp);
     }
     term_win_put(0, 2, FR_TEE_L, C_GREY, pp);       term_win_put(s_w - 1, 2, FR_TEE_R, C_GREY, pp);
-    term_win_put(0, s_h - 3, FR_TEE_L, C_GREY, pp); term_win_put(s_w - 1, s_h - 3, FR_TEE_R, C_GREY, pp);
+    term_win_put(0, s_h - 4, FR_TEE_L, C_GREY, pp); term_win_put(s_w - 1, s_h - 4, FR_TEE_R, C_GREY, pp);
 
     /* A stream playing: its own screen instead of the page. */
     if (s_dl_state == DL_STREAM) {
         char t[120];
         u32 secs = heard_seconds();
         char shown[200];
-        web_show_text(shown, sizeof shown, s_station[0] ? s_station : "A stream");
+        web_show_text(shown, sizeof shown, s_station[0] && !looks_like_id(s_station) ? s_station : s_heard_as[0] ? s_heard_as : "A stream");
         put_text_clipped(4, 4, shown, C_BRIGHT, pp, s_w - 3);
         if (s_now[0]) {
             web_show_text(shown, sizeof shown, s_now);
             term_win_text(4, 6, "now:", C_DIM, pp); put_text_clipped(9, 6, shown, C_TEXT, pp, s_w - 3);
         }
         if (s_dec.decode) {
-            fmt_str(t, sizeof t, "%s%s, mono, %u Hz", s_dec.kind, kbps_text(), (u32)s_dec.rate);
+            fmt_str(t, sizeof t, "%s%s, %s, %u Hz", s_dec.kind, kbps_text(), s_bpf == 2 ? "stereo" : "mono", (u32)s_dec.rate);
             term_win_text(4, 8, t, C_DIM, pp);
-            if (s_buffering)
-                term_win_text(4, 10, s_ran_dry ? "the network fell behind; gathering more first..."
-                                               : "gathering a few seconds before it plays...", C_ACCENT, pp);
-            else {
+            if (net_short()) {           /* it will run out again: say why */
+                fmt_str(t, sizeof t, "it comes in at %u kbps but needs %u, so it will stop now and then",
+                        net_short(), stream_kbps());
+                put_text_clipped(4, s_buffering ? 10 : 12, t, C_ACCENT, pp, s_w - 3);
+            }
+            if (s_buffering) {
+                if (!net_short())
+                    term_win_text(4, 10, s_ran_dry ? "the network fell behind; gathering more first..."
+                                                   : "gathering a few seconds before it plays...", C_ACCENT, pp);
+            } else {
                 /* In hand: what the card has queued, and what is still to
                  * decode, at the recording's rate. */
                 fmt_str(t, sizeof t, "listening for %u:%02u", secs / 60, secs % 60);
                 term_win_text(4, 10, t, C_ACCENT, pp);
                 fmt_str(t, sizeof t, "%u seconds in hand", in_hand());
-                term_win_text(4, 12, t, C_DIM, pp);
+                if (!net_short()) term_win_text(4, 12, t, C_DIM, pp);
             }
         } else
             term_win_text(4, 8, "listening for the first of it...", C_DIM, pp);
@@ -1283,6 +1653,8 @@ static void draw(void)
         }
     }
 
+    pic_paint(&s_pg, s_top, s_vh, s_w, s_dl_state == DL_STREAM || s_cert_shown || s_tabmode);
+
     /* A thumb down the right edge, for where in the page this is. */
     if (s_pg.lines > s_vh) {
         int pos = (s_vh - 1) * s_top / (s_pg.lines - s_vh);
@@ -1300,25 +1672,29 @@ static void draw(void)
     }
 
     /* Status: what is happening, or where the picked link goes. */
-    if (s_leave_armed) {
-        put_text_clipped(2, s_h - 2, "Leave browzer? \1y\1 leaves; any other key stays.", C_ACCENT, pp, s_w - 12);
+    if (save_line()) {
+        put_text_clipped(2, s_h - 3, save_line(), save_col(), pp, s_w - 12);
+    } else if (save_told(0) && s_pg.note[0]) {   /* how far the save is, or what came of it: not a picked link's address */
+        put_text_clipped(2, s_h - 3, s_pg.note, s_pg.note_col, pp, s_w - 12);
+    } else if (s_leave_armed) {
+        put_text_clipped(2, s_h - 3, "Leave browzer? \1y\1 leaves; any other key stays.", C_ACCENT, pp, s_w - 12);
     } else if (s_send_armed) {
-        put_text_clipped(2, s_h - 2, "Unencrypted: anyone on the way can read this form. \1y\1 sends it; any other key keeps it.", C_ACCENT, pp, s_w - 12);
+        put_text_clipped(2, s_h - 3, "Unencrypted: anyone on the way can read this form. \1y\1 sends it; any other key keeps it.", C_ACCENT, pp, s_w - 12);
     } else if (s_finding) {
         int k, cx = 3;
-        term_win_text(2, s_h - 2, "/", C_ACCENT, pp);
-        for (k = 0; k < s_find_len && cx < s_w - 13; k++) term_win_put(cx++, s_h - 2, s_find[k], C_BRIGHT, pp);
-        term_win_put(cx, s_h - 2, ' ', C_TEXT, C_BRIGHT);
+        term_win_text(2, s_h - 3, "/", C_ACCENT, pp);
+        for (k = 0; k < s_find_len && cx < s_w - 13; k++) term_win_put(cx++, s_h - 3, s_find[k], C_BRIGHT, pp);
+        term_win_put(cx, s_h - 3, ' ', C_TEXT, C_BRIGHT);
     } else if (s_find_said && s_pg.note[0]) {
-        put_text_clipped(2, s_h - 2, s_pg.note, s_pg.note_col, pp, s_w - 12);
+        put_text_clipped(2, s_h - 3, s_pg.note, s_pg.note_col, pp, s_w - 12);
     } else if (s_choosing >= 0) {
         PageField *f = &s_pg.fields[s_choosing];
         fmt_str(line, sizeof line, "choosing, %u of %u: \1up\1 and \1down\1 change it, \1enter\1 keeps it",
                 (u32)f->sel + 1, (u32)f->nopt);
-        put_text_clipped(2, s_h - 2, line, C_ACCENT, pp, s_w - 12);
+        put_text_clipped(2, s_h - 3, line, C_ACCENT, pp, s_w - 12);
     } else if (s_typing >= 0) {
-        put_text_clipped(2, s_h - 2, s_pg.fields[s_typing].kind == FK_AREA
-                         ? "typing: \1enter\1 is a new line, \1tab\1 finishes"
+        put_text_clipped(2, s_h - 3, s_pg.fields[s_typing].kind == FK_AREA
+                         ? "typing: \1enter\1 is a new line, \1ctrl-enter\1 sends it, \1tab\1 finishes"
                          : "typing: \1enter\1 sends it, \1esc\1 stops", C_ACCENT, pp, s_w - 12);
     } else if (s_sel && !s_loading && field_of(s_sel)) {
         PageField *f = field_of(s_sel);
@@ -1326,59 +1702,91 @@ static void draw(void)
         if (f->kind == FK_SUBMIT && f->form != FORM_NONE) {
             const char *act = s_pg.forms[f->form].action;
             if (!url_resolve(s_pg.url, act[0] ? act : s_pg.url, where, sizeof where)) where[0] = 0;
-            term_win_text(2, s_h - 2, "sends to", C_ACCENT, pp);
-            put_text_clipped(11, s_h - 2, where, C_TEXT, pp, s_w - 12);
+            term_win_text(2, s_h - 3, "sends to", C_ACCENT, pp);
+            put_text_clipped(11, s_h - 3, where, C_TEXT, pp, s_w - 12);
         } else
-            put_text_clipped(2, s_h - 2,
-                             f->kind == FK_CHECK  ? "a tick box: \1enter\1 ticks or unticks it" :
-                             f->kind == FK_RADIO  ? "one of a set: \1enter\1 picks this one" :
+            put_text_clipped(2, s_h - 3,
+                             f->kind == FK_CHECK  ? "a tick box: \1space\1 ticks or unticks it" :
+                             f->kind == FK_RADIO  ? "one of a set: \1space\1 picks this one" :
                              f->kind == FK_SELECT ? "a list: \1enter\1 to choose from it" :
                                                     "a box: \1enter\1 to type into it", C_ACCENT, pp, s_w - 12);
     } else if (s_sel && !s_loading) {
         char where[PAGE_HREF_MAX + 16];
         if (!url_resolve(s_pg.url, page_href(&s_pg, s_sel - 1), where, sizeof where))
             fmt_str(where, sizeof where, "(not a page: %s)", page_href(&s_pg, s_sel - 1));
-        term_win_text(2, s_h - 2, "->", C_ACCENT, pp);
-        put_text_clipped(5, s_h - 2, where, C_TEXT, pp, s_w - 12);
+        term_win_text(2, s_h - 3, "->", C_ACCENT, pp);
+        put_text_clipped(5, s_h - 3, where, C_TEXT, pp, s_w - 12);
     } else if (s_pg.note[0]) {
-        put_text_clipped(2, s_h - 2, s_pg.note, s_pg.note_col, pp, s_w - 12);
+        put_text_clipped(2, s_h - 3, s_pg.note, s_pg.note_col, pp, s_w - 12);
     }
     if (s_pg.lines > 1) {
         fmt_str(line, sizeof line, "%u/%u", (u32)(s_top + 1), (u32)s_pg.lines);
         for (i = 0; line[i]; i++) { }
-        term_win_text(s_w - 2 - i, s_h - 2, line, C_DIM, pp);
+        term_win_text(s_w - 2 - i, s_h - 3, line, C_DIM, pp);
     }
 
     /* Keys, let into the bottom of the frame. */
     {
         /* A station with versions to choose: its keys, so they are seen. */
-        const char *keys = s_dl_state == DL_STREAM && s_hls_nvar > 1
+        const char *keys = save_keys(s_w) ? save_keys(s_w)
+                         : s_dl_state == DL_STREAM && s_hls_nvar > 1
                              ? (s_hls_rank + 1 >= s_hls_nvar ? " \1-\1 leaner version  \1esc\1 stop "
                                 : s_hls_rank == 0 ? " \1+\1 better version  \1esc\1 stop "
                                 : " \1+\1 better version  \1-\1 leaner  \1esc\1 stop ")
+                         : s_tabmode ? " \1left right\1 pick  \1enter\1 open  \1n\1 new  \1x\1 close  \1esc\1 back "
                          : s_finding ? " type  \1enter\1 find  \1esc\1 cancel "
                          : s_choosing >= 0 ? " \1up down\1 choose  \1enter\1 keep  \1esc\1 undo "
                          : s_editing ? (s_w >= 96 ? " type  \1shift\1 picks  \1ctrl-a\1 all  \1ctrl-c x v\1 copy, cut, paste  \1enter\1 go  \1esc\1 cancel "
                                                   : " type  \1shift\1 picks  \1ctrl-c x v\1  \1enter\1 go  \1esc\1 cancel ")
-                         : s_typing >= 0 ? " type  \1enter\1 send  \1tab\1 done  \1esc\1 stop "
-                         : s_w >= 96 && script_state() == 1
-                             ? " \1tab\1 link  \1enter\1 go  \1bksp\1 back  \1g\1 go to  \1/\1 find  \1b\1 mark  \1m\1 marks  \1j\1 run scripts  \1esc\1 "
-                         : s_w >= 96 && script_state() == 2
-                             ? " \1tab\1 link  \1enter\1 go  \1bksp\1 back  \1g\1 go to  \1/\1 find  \1b\1 mark  \1m\1 marks  \1j\1 stop scripts  \1esc\1 "
-                         : s_w >= 80 && script_state() == 1
-                             ? " \1tab\1 link  \1enter\1 go  \1bksp\1 back  \1g\1 go to  \1b\1 mark  \1j\1 run scripts  \1esc\1 "
-                         : s_w >= 80 ? " \1tab\1 link  \1enter\1 go  \1bksp\1 back  \1g\1 go to  \1/\1 find  \1b\1 mark  \1m\1 marks  \1esc\1 "
+                         : s_typing >= 0 ? " type  \1ctrl-v\1 paste  \1enter\1 send  \1tab\1 done  \1esc\1 stop "
+                         : s_w >= 100 && script_state() == 1
+                             ? " \1tab\1 link  \1enter\1 go  \1bksp\1 back  \1g\1 go to  \1/\1 find  \1b\1 mark  \1^S\1 save  \1m\1 marks  \1j\1 run scripts  \1esc\1 "
+                         : s_w >= 100 && script_state() == 2
+                             ? " \1tab\1 link  \1enter\1 go  \1bksp\1 back  \1g\1 go to  \1/\1 find  \1b\1 mark  \1^S\1 save  \1m\1 marks  \1j\1 stop scripts  \1esc\1 "
+                         : s_w >= 82 && script_state() == 1
+                             ? " \1tab\1 link  \1enter\1 go  \1bksp\1 back  \1g\1 go to  \1b\1 mark  \1^S\1 save  \1j\1 run scripts  \1esc\1 "
+                         : s_w >= 84 ? " \1tab\1 link  \1enter\1 go  \1bksp\1 back  \1g\1 go to  \1/\1 find  \1b\1 mark  \1^S\1 save  \1m\1 marks  \1esc\1 "
+                         : s_w >= 76 ? " \1tab\1 link  \1enter\1 go  \1bksp\1 back  \1g\1 go to  \1b\1 mark  \1^S\1 save  \1m\1 marks  \1esc\1 "
                          : s_w >= 66 ? " \1tab\1 link  \1enter\1 go  \1bksp\1 back  \1g\1 go to  \1b\1 mark  \1m\1 marks  \1esc\1 "
                          : s_w >= 60 ? " \1tab\1 link  \1enter\1 go  \1bksp\1 back  \1g\1 go to  \1esc\1 leave "
                                      : " \1tab\1 \1enter\1 \1bksp\1 \1g\1 \1esc\1 ";
         int kl = 0, i;
+        static char withc[200];
+        /* A secure page: c shows its certificate, said before esc. */
+        if ((s_dl_state == DL_STREAM ? s_st_conn.secure : s_pg.secure) && !s_editing && !s_finding && s_typing < 0 && s_choosing < 0 && !save_active()) {
+            const char *e = keys;
+            int n = 0;
+            while (*e && !(e[0] == 1 && e[1] == 'e' && e[2] == 's' && e[3] == 'c')) e++;
+            if (*e) {
+                for (i = 0; keys + i < e && n < 150; i++) withc[n++] = keys[i];
+                fmt_str(withc + n, sizeof withc - (u32)n, "\1c\1 cert  %s", e);
+                for (i = 0; withc[i]; i++) if (withc[i] != 1) kl++;
+                if (kl < s_w - 4) keys = withc;          /* only if it still fits */
+                kl = 0;
+            }
+        }
         for (i = 0; keys[i]; i++) if (keys[i] != 1) kl++;   /* the pink marks take no room */
         if (kl < s_w - 4) put_text_clipped((s_w - kl) / 2, s_h - 1, keys, C_DIM, pp, s_w - 1);
     }
+    /* The keys the bar has no room for, a row above it, while browsing. */
+    if (!save_keys(s_w) && !(s_dl_state == DL_STREAM && s_hls_nvar > 1) && !s_tabmode && !s_finding
+        && s_choosing < 0 && !s_editing && s_typing < 0) {
+        static char more[160];
+        PlayerNow pn;
+        int kl = 0, i;
+        A->player_now(&pn);
+        fmt_str(more, sizeof more, " \1r\1 reload  \1h\1 home  \1T\1 tabs  \1space\1 page down%s ",
+                s_music || (pn.state && pn.kind == 2) ? "  \1s\1 stop music" : "");
+        for (i = 0; more[i]; i++) if (more[i] != 1) kl++;
+        if (kl < s_w - 4) put_text_clipped((s_w - kl) / 2, s_h - 2, more, C_DIM, pp, s_w - 1);
+    }
+    if (s_cert_shown) cert_box(pp);
 }
 
+static u32 s_busy_at;                    /* when something was last seen going on */
 static void progress(void)
 {
+    s_busy_at = A->ms();
     music_feed();
     draw();
     main_pump(1);
@@ -1411,6 +1819,8 @@ static Mark s_mark[MARKS];
 static int  s_nmarks, s_marks_read, s_del_armed;
 static u8   s_mfile[8192];
 
+#pragma GCC push_options
+#pragma GCC optimize("Os")       /* small over fast: the floppy is the wait */
 static void marks_read(void)
 {
     AppFile f;
@@ -1471,6 +1881,8 @@ static int mark_find(const char *url)
     return -1;
 }
 
+#pragma GCC pop_options
+
 static void say(const char *t, u8 col)
 {
     fmt_str(s_pg.note, sizeof s_pg.note, "%s", t);
@@ -1528,6 +1940,8 @@ static void find_step(int dir)
     s_find_said = 1;
 }
 
+#pragma GCC push_options
+#pragma GCC optimize("Os")       /* small over fast: a page of our own, once a key */
 /* Text safe to put into a page we write ourselves. */
 static int html_text(char *out, int n, int cap, const char *t)
 {
@@ -1577,6 +1991,19 @@ static int mark_link(char *page, int n, int cap, int i)
  * show comes from BOOKMARK.TXT, 8 KB at most: each address twice, each
  * byte five at most once made safe, and the words around them. */
 static char s_mypage[sizeof s_home_top + sizeof s_home_help + 2 * 5 * 8192 + MARKS * 60 + 600];
+
+/* The page's certificate and connection, as a page of its own; bksp goes
+ * back to the page. */
+static void cert_show(void)
+{
+    int sec, chk;
+    (void)conn_shown(&sec, &chk);
+    if (!sec) { say("Not encrypted: there is no certificate to show.", C_DIM); return; }
+    s_cert_shown = 1;
+    A->wire("[browzer] c: the certificate\n");
+    draw();
+}
+
 
 static void home(void)
 {
@@ -1686,13 +2113,80 @@ static void mark_change(int key)
     s_top = top;
     say(key == 'd' ? "Deleted." : "Changed. \1h\1 shows the home page.", C_DIM);
 }
+#pragma GCC pop_options
 
+/* An .m4a too big to keep, with its index after the sound (the first
+ * bytes said where: s_late_at): the index asked for alone, from there to
+ * the end (an HTTP Range request), read into the half of s_dl a stream
+ * leaves free, then the sound from its start to the index, played as any
+ * stream.  A server that sends files only whole cannot do that: why goes
+ * in s_late_why, and the state comes back. */
+static const char *s_late_why;
+static int late_index(void)
+{
+    char url[URL_MAX];
+    int i;
+    for (i = 0; s_dl_url[i] && i < (int)sizeof url - 1; i++) url[i] = s_dl_url[i];
+    url[i] = 0;
+    s_late = 1; s_dl_state = DL_NONE; s_dl_len = 0;
+    web_range_from = s_late_at;
+    (void)http_load(url, &s_pg, 0);
+    s_late_why = s_dl_state != DL_BIG ? 0 : web_ranges ? "Its index is too big to keep: 1 MB at most.\n"
+               : "This server sends only whole files, and browzer keeps 2 MB at most.\n";
+    if (s_late_why) A->wire(s_late_why);
+    if (s_dl_state == DL_CAME) {
+        s_in.buf = s_dl; s_in.len = s_dl_len; s_in.pos = 0; s_in.done = 1; s_in.base = s_late_at; s_in.hunt = 0;
+        mp4_room(s_dl + ST_MAX, DL_MAX - ST_MAX);
+        s_dl_state = DL_UNPLAYABLE;
+        if (mp4_index(&s_in, &s_dec)) {
+            if (s_dec.len_ms) s_dec.kbps = (int)((double)(s_late_at - s_late_from) * 8.0 / s_dec.len_ms);
+            s_late = 2;
+            web_range_from = s_late_from; web_range_to = s_late_at - 1;
+            (void)http_load(url, &s_pg, 0);
+        }
+    }
+    s_late = 0;
+    web_range_from = web_range_to = 0;
+    return s_dl_state ? s_dl_state : DL_BROKE;
+}
 
-/* A page, or the answer to a form sent to url (post, of postlen bytes). */
-static void go_with(const char *url, const u8 *post, int postlen)
+#define MADE_MAX 1000                    /* of s_mypage, for a page made to say what came instead of one */
+#pragma GCC push_options
+#pragma GCC optimize("Os")
+/* A page of our own for one that did not come: what happened in technical
+ * words (its kind, then the details), then in human ones, then the keys. */
+static void explain(const char *title, const char *kind, const char *tech, const char *human, const char *keys)
+{
+    fmt_str(s_mypage, MADE_MAX,
+            "<title>%s</title><h2>Technical %sDescription</h2><p>%s - %s</p>"
+            "<h2>In human:</h2><p>%s</p><p>%s<kbd>backspace</kbd> goes back, <kbd>g</kbd> goes somewhere else.</p>",
+            title, kind[5] == '2' ? "" : "Error ", kind, tech, human, keys);   /* "HTTP 2..": empty, but no error */
+    http_page_html(s_mypage, &s_pg);
+}
+#define AGAIN "<kbd>r</kbd> tries again, "
+
+/* The server answered with a code and no page to go with it: what the
+ * code means, as a page.  How it came (the padlock) stays. */
+static void code_page(void)
+{
+    char kind[56], t[96];
+    int st = s_pg.status, sec = s_pg.secure, pq = s_pg.pq;
+    const char *name, *tech, *says = http_code_says(st, &name, &tech);
+    fmt_str(kind, sizeof kind, "HTTP %u%s%s", (u32)st, name[0] ? " " : "", name);
+    explain(kind + 5, kind, tech, says, AGAIN);
+    script_none();
+    s_pg.status = st; s_pg.secure = sec; s_pg.pq = pq;
+    fmt_str(t, sizeof t, "[page] explained: %u %s\n", (u32)st, name);
+    A->wire(t);
+}
+#pragma GCC pop_options
+
+/* A page, or the answer to a form sent to url (post). */
+static void go_with(const char *url, const Post *post)
 {
     int loaded;
     s_loads++;
+    if (!s_redial) s_hush = 0;           /* somewhere new: its own chances */
     s_top = 0;
     s_sel = 0;
     s_typing = -1;
@@ -1701,32 +2195,54 @@ static void go_with(const char *url, const u8 *post, int postlen)
     s_loading = 1;
     s_pg.title[0] = 0;
     s_pg.lines = 1;
+    {   /* the first time: the network joined and the clock set from the time
+         * servers, seconds on this machine; said, not left to look frozen */
+        static int said;
+        if (!said) {
+            fmt_str(s_pg.note, sizeof s_pg.note, "Joining the network, setting the clock...");
+            s_pg.note_col = C_BUSY;
+            said = 1;
+        }
+    }
     progress();
     if (!A->net_online()) {
         page_clear(&s_pg);
-        fmt_str(s_pg.note, sizeof s_pg.note, "No network. Try the network command.");
+        fmt_str(s_pg.note, sizeof s_pg.note, web_stop_said() ? "Stopped." : "No network. Try the network command.");
+        { char t[64]; fmt_str(t, sizeof t, "[web] %s\n", s_pg.note); A->wire(t); }   /* as web.c's notes go */
         s_pg.note_col = C_ACCENT;
         s_loading = 0;
         return;
     }
     s_dl_state = 0;
-    loaded = http_load(url, &s_pg, post, postlen);
+    web_raw_id = s_slot[s_cur] * 2;      /* the page as it comes, kept for its tab */
+    web_raw_len = 0; web_raw_ok = 1; web_raw_html = 1;
+    A->tabs_write(web_raw_id, 0, 0, 0);
+    loaded = http_load(url, &s_pg, post);
+    web_raw_id = -1;
+    s_posted = post != 0;
+    s_raw_len = web_raw_len; s_raw_html = web_raw_html;
+    s_raw_ok = loaded && web_raw_ok && !s_dl_state && web_raw_len;
     if (s_dl_state) {
         /* Not a page: what came instead. */
-        static char html[900];
+        char *html = s_mypage;
         char name[64], hname[400];
         const char *what = 0, *u;
-        int i, k = 0, st = s_dl_state;
+        int i, k = 0, st = s_dl_state, small, keeps = 0;
         s_dl_state = DL_NONE;
         for (u = s_dl_url, i = 0; s_dl_url[i]; i++) if (s_dl_url[i] == '/') u = s_dl_url + i + 1;
         while (u[k] && u[k] != '?' && u[k] != '#' && k < 63) { name[k] = u[k]; k++; }
         name[k] = 0;
+        /* Small enough for the music player: kept as it came, since a
+         * song is changed where it lies by loading it. */
+        small = st == DL_CAME && s_dl_len <= PLAYER_BYTES_MAX && s_dl_len <= DL_MAX / 2 && !hls_is(s_dl, s_dl_len) && !is_playlist();
+        if (small) memcpy(s_dl + DL_MAX / 2, s_dl, s_dl_len);
+        if (stream_name() && stream_name() != s_title) fmt_str(name, sizeof name, "%s", stream_name());
         if (!name[0]) fmt_str(name, sizeof name, "%s", s_station[0] ? s_station : "this");
         hname[html_text(hname, 0, (int)sizeof hname, name)] = 0;   /* the server's words: shown, never read as tags */
 
         /* A station that hung up is called again, five times at most in a
          * row; a minute of listening starts the count again. */
-        if (st == DL_STREAM_END && !s_esc && s_live) {
+        if (st == DL_STREAM_END && !s_esc && !web_stopped() && s_live) {
             if (A->ms() - s_conn_ms > 60000) s_redials = 0;
             if (s_redials < 5) {
                 char again[PAGE_HREF_MAX + 16];
@@ -1734,13 +2250,14 @@ static void go_with(const char *url, const u8 *post, int postlen)
                 again[i] = 0;
                 s_redials++;
                 s_redial = 1;
-                go_with(again, 0, 0);
+                go_with(again, 0);
                 s_redial = 0;
                 return;
             }
         }
 
-        if (st == DL_CAME && hls_is(s_dl, s_dl_len)) st = hls_play();   /* pieces, followed */
+        if (st == DL_CAME && hls_is(s_file, s_dl_len)) st = hls_play();   /* pieces, followed */
+        if (st == DL_LATE) st = late_index();
         if (st == DL_CAME && is_playlist()) {
             /* Each of its servers in turn, until one answers with sound. */
             char cand[4][PAGE_HREF_MAX + 16];
@@ -1748,68 +2265,105 @@ static void go_with(const char *url, const u8 *post, int postlen)
             while (nc < 4 && playlist_url(cand[nc], (int)sizeof cand[0], nc)) nc++;
             for (c = 0; c < nc; c++) {
                 s_answered = 0;
-                go_with(cand[c], 0, 0);
-                if (s_answered || s_esc) return;
+                go_with(cand[c], 0);
+                if (s_answered || s_esc || web_stopped()) return;
             }
             if (nc) return;
             what = "<p>A playlist, but with no address in it that browzer can follow.</p>";
         }
         if (what) {
-            fmt_str(html, sizeof html, "<title>%s</title><h1>%s</h1>%s", hname, hname, what);
-        } else if (st == DL_CAME && tracker_load(s_dl, s_dl_len, DL_MAX, 22050)) {
+            fmt_str(html, MADE_MAX, "<title>%s</title><h1>%s</h1>%s", hname, hname, what);
+        } else if (small && tracker_load(s_dl, s_dl_len, PLAYER_BYTES_MAX, 22050) &&
+                   (music_stop(), keeps = A->player_bytes(s_dl + DL_MAX / 2, s_dl_len, song_name(name, tracker_kind())))) {
+            /* A song small enough for the music player, which loads its own
+             * copy (s_dl + DL_MAX / 2, as it came) just as it loaded here. */
+            fmt_str(html, MADE_MAX, "<title>%s</title><h1>%s</h1><p>A %u-channel %s song, in the music player.</p>"
+                    "<p>It plays on whatever is open, browzer closed too: the HUD shows it. <kbd>s</kbd> stops it.</p>",
+                    tracker_title()[0] ? esc(tracker_title()) : hname, tracker_title()[0] ? esc(tracker_title()) : hname,
+                    (u32)tracker_channels(), tracker_kind());
+        } else if (st == DL_CAME && (!small || (memcpy(s_dl, s_dl + DL_MAX / 2, s_dl_len), 1)) &&
+                   tracker_load(s_file, s_dl_len, s_file_cap, 22050)) {
             /* Loaded once only: loading changes the file where it lies. */
             if (music_start(1, 0)) {
+                keeps = 1;
                 s_lock = 1;
                 tracker_rate(s_rate);
                 s_lock = 0;
                 music_feed();
-                fmt_str(html, sizeof html, "<title>%s</title><h1>%s</h1><p>A %u-channel %s song, playing.</p>"
+                fmt_str(html, MADE_MAX, "<title>%s</title><h1>%s</h1><p>A %u-channel %s song, playing.</p>"
                         "<p>It goes on playing while you browse. <kbd>s</kbd> stops it.</p>",
                         tracker_title()[0] ? esc(tracker_title()) : hname, tracker_title()[0] ? esc(tracker_title()) : hname,
                         (u32)tracker_channels(), tracker_kind());
             } else
-                fmt_str(html, sizeof html, "<title>no sound</title><h1>%s</h1><p>A song -- but this machine has "
+                fmt_str(html, MADE_MAX, "<title>no sound</title><h1>%s</h1><p>A song -- but this machine has "
                         "no sound card that plays recordings.</p>", hname);
         } else if (st == DL_CAME) {
-            s_in.buf = s_dl; s_in.len = s_dl_len; s_in.pos = 0; s_in.done = 1;
+            s_in.buf = s_file; s_in.len = s_dl_len; s_in.pos = 0; s_in.done = 1; s_in.base = 0; s_in.hunt = 0;
             s_buffering = 0;
             if (audio_detect(&s_in, &s_dec, s_dl_type) == 1) {
-                if (music_start(2, s_dec.rate)) {
+                const char *kind = s_dec.kind, *k = kbps_text();
+                if (small && (music_stop(), keeps = A->player_bytes(s_dl, s_dl_len, name))) {
+                    fmt_str(html, MADE_MAX, "<title>%s</title><h1>%s</h1><p>%s%s, in the music player.</p>"
+                            "<p>It plays on whatever is open, browzer closed too: the HUD shows it. <kbd>s</kbd> stops it.</p>",
+                            hname, hname, kind, k);
+                } else if (music_start(2, s_dec.rate)) {
+                    keeps = 1;
                     fmt_str(s_title, sizeof s_title, "%s", name);
                     music_feed();
-                    fmt_str(html, sizeof html, "<title>%s</title><h1>%s</h1><p>%s%s, playing.</p>"
+                    fmt_str(html, MADE_MAX, "<title>%s</title><h1>%s</h1><p>%s%s, playing.</p>"
                             "<p>It goes on playing while you browse. <kbd>s</kbd> stops it.</p>",
                             hname, hname, s_dec.kind, kbps_text());
                 } else
-                    fmt_str(html, sizeof html, "<title>no sound</title><h1>%s</h1><p>A recording -- but this "
+                    fmt_str(html, MADE_MAX, "<title>no sound</title><h1>%s</h1><p>A recording -- but this "
                             "machine has no sound card that plays recordings.</p>", hname);
             } else
-                fmt_str(html, sizeof html, "<title>a file</title><h1>Not a page</h1><p>That is %s, %u bytes, "
+                fmt_str(html, MADE_MAX, "<title>a file</title><h1>Not a page</h1><p>That is %s, %u bytes, "
                         "and browzer cannot show it or play it.</p>", esc(s_dl_type), s_dl_len);
         } else if (st == DL_STREAM_END) {
-            fmt_str(html, sizeof html, "<title>%s</title><h1>%s</h1><p>%s</p>%s%s%s",
+            fmt_str(html, MADE_MAX, "<title>%s</title><h1>%s</h1><p>%s</p>%s%s%s",
                     s_station[0] ? esc(s_station) : hname, s_station[0] ? esc(s_station) : hname,
                     s_esc ? "Stopped." : s_live ? "The station stopped answering, five times running." :
                     s_music ? "That was all of it; the last of it is still playing." : "The stream ended.",
                     s_now[0] ? "<p>Last playing: " : "", s_now[0] ? esc(s_now) : "", s_now[0] ? "</p>" : "");
+        } else if (s_late_why) {
+            fmt_str(html, MADE_MAX, "<title>%s</title><h1>%s</h1><p>That is an .m4a with its index after the sound. %s</p>",
+                    hname, hname, s_late_why);
+            s_late_why = 0;
         } else if (st == DL_UNPLAYABLE && s_hls_why) {
-            fmt_str(html, sizeof html, "<title>%s</title><h1>%s</h1><p>That is a radio stream in pieces (HLS). %s</p>",
+            fmt_str(html, MADE_MAX, "<title>%s</title><h1>%s</h1><p>That is a radio stream in pieces (HLS). %s</p>",
                     hname, hname, s_hls_why);
             s_hls_why = 0;
         } else if (st == DL_UNPLAYABLE) {
-            fmt_str(html, sizeof html, "<title>%s</title><h1>%s</h1><p>That is %s, which browzer cannot play "
+            fmt_str(html, MADE_MAX, "<title>%s</title><h1>%s</h1><p>That is %s, which browzer cannot play "
                     "(mp3, mp2, AAC, .m4a, Ogg, Opus, FLAC, wav, .mod, .xm, .s3m and .it it can).</p>", hname, hname, esc(s_dl_type));
         } else if (st == DL_NOCARD) {
-            fmt_str(html, sizeof html, "<title>no sound</title><h1>%s</h1><p>This machine has no sound card "
+            fmt_str(html, MADE_MAX, "<title>no sound</title><h1>%s</h1><p>This machine has no sound card "
                     "that plays recordings.</p>", hname);
         } else if (st == DL_BIG) {
-            fmt_str(html, sizeof html, "<title>a file</title><h1>Not a page</h1><p>That is %s, too big to keep "
-                    "here: 2 MB at most.</p>", esc(s_dl_type));
+            static const char *const most[] = {
+                " (7 MB at most for a song or a recording, 2 MB for anything else)",
+                "",                                  /* (was: a page's scripts; following the link leaves them) */
+                " while a big song is playing (2 MB at most then)" };
+            char size[24];
+            if (s_big_len > DL_MAX) fmt_str(size, sizeof size, "%u.%u MB", s_big_len >> 20, ((s_big_len & 0xFFFFFu) * 10) >> 20);
+            else fmt_str(size, sizeof size, "over %u MB", s_dl_len > DL_MAX ? 7u : 2u);   /* it did not say how big */
+            fmt_str(html, MADE_MAX, "<title>a file</title><h1>Not a page</h1><p>That is %s, %s: too big to "
+                    "open here%s.</p><p><kbd>Ctrl+S</kbd> saves it to the inventory, any size; a song or "
+                    "recording plays from there.</p>", esc(s_dl_type), size, most[s_big_why]);
         } else {
-            fmt_str(html, sizeof html, "<title>a file</title><h1>Not a page</h1><p>It stopped coming before "
+            fmt_str(html, MADE_MAX, "<title>a file</title><h1>Not a page</h1><p>It stopped coming before "
                     "it was all here.</p>");
         }
+        if (!s_music) file_home();       /* borrowed, and nothing plays from it */
         http_page_html(html, &s_pg);
+        if (keeps) {                     /* music began: these words are the tab's page, so that coming
+                                            back to the tab draws them and fetches nothing (the song goes on) */
+            u32 hl = 0;
+            while (html[hl]) hl++;
+            s_raw_ok = A->tabs_write(s_slot[s_cur] * 2, 0, (const u8 *)html, hl);
+            s_raw_len = hl; s_raw_html = 1;
+        }
+        script_none();                   /* a page of mine: no scripts of the last one's */
         for (i = 0; s_dl_url[i] && i < (int)sizeof s_pg.url - 1; i++) s_pg.url[i] = s_dl_url[i];
         s_pg.url[i] = 0;
         s_loading = 0;
@@ -1818,44 +2372,51 @@ static void go_with(const char *url, const u8 *post, int postlen)
     if (!loaded && s_pg.lines <= 1 && s_pg.col == 0) {
         /* Nothing came: say why on the page itself, not only in the
          * status line, and keep the address so r can try again. */
-        static char html[600];
         char why[128], where[PAGE_HREF_MAX + 16];
         int i;
         for (i = 0; s_pg.note[i]; i++) why[i] = s_pg.note[i];
         why[i] = 0;
         for (i = 0; s_pg.url[i]; i++) where[i] = s_pg.url[i];
         where[i] = 0;
-        if (s_pg.wanted_cert)
-            fmt_str(html, sizeof html,
-                    "<title>not on the list</title><h2>This site wants to know who you are.</h2>"
-                    "<p>ERROR CODE: TLS alert %d, %s</p>"
-                    "<p>In plain words: look buddy, you're not on the list. This site wants your "
-                    "browser to present proper credentials, a certificate of your own, and you "
-                    "don't have any. You're probably not supposed to be here.</p>"
-                    "<p><kbd>backspace</kbd> goes back, <kbd>g</kbd> goes somewhere else.</p>",
-                    s_pg.wanted_cert, s_pg.wanted_cert == 116 ? "certificate_required"
-                                    : s_pg.wanted_cert == 42 ? "bad_certificate" : "handshake_failure");
-        else if (s_pg.untrusted)
-            fmt_str(html, sizeof html,
-                    "<title>who is this?</title><h2>This site could not prove who it is.</h2>"
-                    "<p>%s</p><p>That can mean somebody is pretending to be it, or that the "
-                    "site is set up wrong, or that this laptop's clock is.</p>"
-                    "<p><kbd>a</kbd> goes there anyway, unchecked -- type nothing private. "
-                    "backspace goes back.</p>", esc(why));
-        else
-            fmt_str(html, sizeof html,
-                    "<title>could not open it</title><h2>That page did not come.</h2>"
-                    "<p>%s</p><p>r tries again, backspace goes back, g goes somewhere else.</p>",
-                    why[0] ? esc(why) : "Nothing answered.");
-        if (s_pg.wanted_cert) A->wire("[page] not on the list: it wanted a certificate of ours\n");
         {
-            int untrusted = s_pg.untrusted;
-            http_page_html(html, &s_pg);
+            /* page_clear forgets these: read first, the last put back so a can still go anyway */
+            int untrusted = s_pg.untrusted, wanted = s_pg.wanted_cert;
+            const char *kind, *human = web_fail_says(why, &kind);
+            if (wanted) {
+                char alert[48];
+                fmt_str(alert, sizeof alert, "TLS alert %d, %s", wanted, wanted == 116 ? "certificate_required"
+                        : wanted == 42 ? "bad_certificate" : "handshake_failure");
+                explain("not on the list", alert, "This site wants a certificate of your own, and you don't have any.",
+                        "Look buddy, you're not on the list. You're probably not supposed to be here.", "");
+                A->wire("[page] not on the list: it wanted a certificate of ours\n");
+            } else if (untrusted)
+                explain("who is this?", "Certificate not trusted", esc(why),
+                        "This site could not prove who it is. Somebody may be pretending to be it, or the site is set "
+                        "up wrong, or this laptop's clock is.",
+                        "<kbd>a</kbd> goes there anyway, unchecked: type nothing private. ");
+            else if (!kind[0]) {
+                fmt_str(s_mypage, MADE_MAX, "<title>stopped</title><h2>Stopped.</h2><p>" AGAIN
+                        "<kbd>backspace</kbd> goes back, <kbd>g</kbd> goes somewhere else.</p>");
+                http_page_html(s_mypage, &s_pg);
+            } else {
+                char t[96];
+                explain("could not open it", kind, why[0] ? esc(why) : "Nothing answered.", human, AGAIN);
+                fmt_str(t, sizeof t, "[page] explained: %s\n", kind);
+                A->wire(t);
+            }
+            script_none();
             s_pg.untrusted = untrusted;  /* so a can still go anyway        */
         }
         for (i = 0; where[i]; i++) s_pg.url[i] = where[i];
         s_pg.url[i] = 0;
         fmt_str(s_pg.note, sizeof s_pg.note, "%s", why);
+        s_pg.note_col = C_ACCENT;
+    }
+    /* A site's own words for it are left as they are (its "are you human?"
+     * page is a 403 too), and the status line says what the code means. */
+    if (loaded && s_pg.status && !s_raw_len && (s_pg.status >= 300 || !s_pg.bytes)) code_page();
+    if (loaded && s_pg.status >= 300) {
+        http_code_line(s_pg.note, sizeof s_pg.note, s_pg.status);
         s_pg.note_col = C_ACCENT;
     }
     s_loading = 0;
@@ -1873,10 +2434,11 @@ static void go_with(const char *url, const u8 *post, int postlen)
             fmt_str(s_pg.note, sizeof s_pg.note, "%s", script_note());
             s_pg.note_col = C_DIM;
         }
+        if (s_pg.cut && (!s_pg.secure || s_pg.checked)) page_cut(&s_pg);   /* a box cut as the page came */
     }
 }
 
-static void go(const char *url) { go_with(url, 0, 0); }
+static void go(const char *url) { go_with(url, 0); }
 
 /* A page that asked to be loaded again (<meta refresh>): chat pages without
  * JavaScript show new messages this way.  Only short waits are kept --
@@ -1908,20 +2470,50 @@ static void refresh_page(void)
 }
 
 /* ---- forms ----------------------------------------------------------------- */
-/* Bytes as a form sends them: letters and digits as they are, a space as
- * +, anything else as %XX. */
-static int urlenc(u8 *out, int n, int cap, const char *p, u32 len)
+/* A form as it is sent: pieces -- a field's name or value in the page's
+ * pool, or words of our own -- each written out its way, a few KB at a
+ * time as the connection takes them (Post, web.h): a box of half a
+ * megabyte needs no copy.  URL-encoded, letters and digits go as they
+ * are, a space as +, anything else as %XX; multipart, as they are, a line
+ * end as CR LF, and in a name a quote or line end as %22, %0A. */
+enum { PC_RAW, PC_URL, PC_CRLF, PC_NAME };
+typedef struct { const char *p; u32 n; u8 how; } Piece;
+#define PIECES (PAGE_FIELDS * 5 + 2)
+static Piece s_pc[PIECES];
+static int   s_npc, s_pi;                /* the pieces, the one being sent   */
+static u32   s_po;                       /* and how far into it              */
+static char  s_bound[40], s_ctype[72];
+
+static __attribute__((noinline)) void piece(const char *p, u32 n, int how)
+{
+    if (s_npc < PIECES) { s_pc[s_npc].p = p; s_pc[s_npc].n = n; s_pc[s_npc++].how = (u8)how; }
+}
+static __attribute__((noinline)) void piece_s(const char *p) { u32 n = 0; while (p[n]) n++; piece(p, n, PC_RAW); }
+
+static u32 form_part(u8 *out, u32 cap, int first)
 {
     static const char hexd[] = "0123456789ABCDEF";
-    u32 i;
-    for (i = 0; i < len && n < cap - 7; i++) {          /* room for the longest, and what follows */
-        u8 c = (u8)p[i];
-        if ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
-            c == '-' || c == '_' || c == '.' || c == '*') out[n++] = c;
-        else if (c == ' ') out[n++] = '+';
-        else if (c == '\n') { out[n++] = '%'; out[n++] = '0'; out[n++] = 'D';
-                              out[n++] = '%'; out[n++] = '0'; out[n++] = 'A'; }
-        else { out[n++] = '%'; out[n++] = (u8)hexd[c >> 4]; out[n++] = (u8)hexd[c & 15]; }
+    u32 n = 0;
+    if (first) { s_pi = 0; s_po = 0; }
+    while (s_pi < s_npc) {
+        const Piece *p = &s_pc[s_pi];
+        u8 c, b[6];
+        int k = 0, how = p->how;
+        if (s_po >= p->n) { s_pi++; s_po = 0; continue; }
+        c = (u8)p->p[s_po];
+        if (how == PC_URL && ((c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                              c == '-' || c == '_' || c == '.' || c == '*')) b[k++] = c;
+        else if (how == PC_URL && c == ' ') b[k++] = '+';
+        else if ((how == PC_URL || how == PC_CRLF) && c == '\n') {
+            if (how == PC_URL) { b[k++] = '%'; b[k++] = '0'; b[k++] = 'D'; b[k++] = '%'; b[k++] = '0'; b[k++] = 'A'; }
+            else { b[k++] = '\r'; b[k++] = '\n'; }
+        } else if (how == PC_URL || (how == PC_NAME && (c == '"' || c == '\n' || c == '\r'))) {
+            b[k++] = '%'; b[k++] = (u8)hexd[c >> 4]; b[k++] = (u8)hexd[c & 15];
+        } else b[k++] = c;
+        if (n + (u32)k > cap) break;
+        memcpy(out + n, b, (u32)k);
+        n += (u32)k;
+        s_po++;
     }
     return n;
 }
@@ -1948,55 +2540,72 @@ static void submit(PageField *by)
     if (script_submit(&s_pg, by->form)) return;        /* a script took it      */
     form = &s_pg.forms[by->form];
     char url[PAGE_HREF_MAX + 16];
-    int n = 0, i, cap = (int)sizeof s_body;
+    int i, multi = form->post == 2;
+    Post post;
+    u32 n;
 
+    if (multi) {
+        u8 r[8];
+        A->random(r, sizeof r);
+        fmt_str(s_bound, sizeof s_bound, "--browzer%x%x%x%x%x%x%x%x", r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7]);
+        fmt_str(s_ctype, sizeof s_ctype, "multipart/form-data; boundary=%s", s_bound + 2);
+    }
+    s_npc = 0;
     for (i = 0; i < s_pg.nfields; i++) {
         PageField *f = &s_pg.fields[i];
         if (f->form != by->form || !f->nlen) continue;
         if (f->kind == FK_SUBMIT && f != by) continue;
         if ((f->kind == FK_CHECK || f->kind == FK_RADIO) && !f->on) continue;
         if (f->kind == FK_SELECT && !f->nopt) continue;
-        if (n >= cap - 8) break;                       /* too big: said below */
-        if (n) s_body[n++] = '&';
-        n = urlenc(s_body, n, cap, s_pg.pool + f->name, f->nlen);
-        s_body[n++] = '=';
-        n = urlenc(s_body, n, cap, s_pg.pool + f->val, f->vlen);
+        if (multi) {
+            piece_s(s_bound); piece_s("\r\nContent-Disposition: form-data; name=\"");
+            piece(s_pg.pool + f->name, f->nlen, PC_NAME); piece_s("\"\r\n\r\n");
+            piece(s_pg.pool + f->val, f->vlen, PC_CRLF); piece_s("\r\n");
+        } else {
+            if (s_npc) piece_s("&");
+            piece(s_pg.pool + f->name, f->nlen, PC_URL); piece_s("=");
+            piece(s_pg.pool + f->val, f->vlen, PC_URL);
+        }
     }
-    if (n >= cap - 8) {
-        fmt_str(s_pg.note, sizeof s_pg.note, "That form is too big to send.");
-        s_pg.note_col = C_ACCENT;
-        return;
-    }
+    if (multi) { piece_s(s_bound); piece_s("--\r\n"); }
     if (!url_resolve(s_pg.url, form->action[0] ? form->action : s_pg.url, url, sizeof url)) {
         fmt_str(s_pg.note, sizeof s_pg.note, "The form says to send it nowhere I can find.");
         s_pg.note_col = C_ACCENT;
         return;
     }
-    push_history();
     if (form->post) {
-        go_with(url, s_body, n);
+        static u8 scratch[4096];
+        u32 m = form_part(scratch, sizeof scratch, 1);
+        for (n = 0; m; m = form_part(scratch, sizeof scratch, 0)) n += m;   /* how long it is */
+        post.type = multi ? s_ctype : "application/x-www-form-urlencoded";
+        post.len = n;
+        post.part = form_part;
+        push_history();
+        go_with(url, &post);
     } else {
         /* A GET form: what it says goes after a ? in the address. */
         int k = 0;
         while (url[k] && url[k] != '?' && url[k] != '#') k++;
-        if (k + 1 + n >= (int)sizeof url) {
+        url[k++] = '?';
+        n = form_part((u8 *)url + k, (u32)((int)sizeof url - 1 - k), 1);
+        if (s_pi < s_npc) {
             fmt_str(s_pg.note, sizeof s_pg.note, "Too much to send in an address.");
             s_pg.note_col = C_ACCENT;
             return;
         }
-        url[k++] = '?';
-        for (i = 0; i < n; i++) url[k++] = (char)s_body[i];
-        url[k] = 0;
+        url[k + (int)n] = 0;
+        push_history();
         go(url);
     }
 }
 
-/* One typed character into the box being typed into, as UTF-8. */
-static void type_char(PageField *f, int k)
+/* One character (a key, or a letter as FLOPOS writes them) into the box
+ * being typed into, as UTF-8.  0, and said, when the box is full. */
+static int type_char(PageField *f, int k)
 {
     char b[3];
     int n = 0, i;
-    unsigned cp = (k >= 0x80 && k < 0x100) ? a_unicode(k) : 0;
+    unsigned cp = k >= 0x80 && k < 0x110000 ? a_unicode(k) : 0;   /* not the arrows and such */
     if (cp >= 0x800) {
         b[0] = (char)(0xE0 | (cp >> 12)); b[1] = (char)(0x80 | ((cp >> 6) & 0x3F));
         b[2] = (char)(0x80 | (cp & 0x3F)); n = 3;
@@ -2005,9 +2614,10 @@ static void type_char(PageField *f, int k)
     } else if (k == '\n' || (k >= 32 && k < 127)) {
         b[0] = (char)k; n = 1;
     }
-    if (!n || f->vlen + (u32)n > f->vcap) return;
+    if (!n) return 1;
+    if (!page_field_room(&s_pg, f, f->vlen + (u32)n)) return 0;   /* and said */
     for (i = 0; i < n; i++) s_pg.pool[f->val + f->vlen++] = b[i];
-    page_field_show(&s_pg, (int)(f - s_pg.fields));
+    return 1;
 }
 
 static void unchar(PageField *f)
@@ -2125,8 +2735,7 @@ static void edit_copy(void)
     int a = s_edit_anc < s_edit_cur ? s_edit_anc : s_edit_cur;
     int b = s_edit_anc < s_edit_cur ? s_edit_cur : s_edit_anc;
     if (s_edit_anc < 0 || a == b) return;
-    memcpy(s_clip, s_edit + a, (u32)(b - a));
-    s_clip_len = b - a;
+    A->clip_put(s_edit + a, b - a);      /* the one clipboard: scribe and the shell paste it too */
 }
 
 /* One of a set of choices picked: the others with its name let go. */
@@ -2171,6 +2780,13 @@ static void choose_letter(PageField *f, int ch)
     }
 }
 
+/* The picked link is a tick box or one of a set: space is its key. */
+static int on_tick(void)
+{
+    PageField *f = s_sel ? field_of(s_sel) : 0;
+    return f && (f->kind == FK_CHECK || f->kind == FK_RADIO);
+}
+
 static void follow(void)
 {
     char url[PAGE_HREF_MAX + 16];
@@ -2187,8 +2803,115 @@ static void follow(void)
         return;
     }
     if (!url_resolve(s_pg.url, page_href(&s_pg, s_sel - 1), url, sizeof url)) return;
+    {                                            /* the link's words, for a stream's name */
+        int i, n = 0, all = s_pg.lines * s_pg.width, sp = 0;
+        for (i = 0; i < all && n < (int)sizeof s_link_words - 4; i++) {
+            u32 ch = s_pg.cells[i].ch;
+            if (s_pg.cells[i].link != s_sel) { sp = n > 0; continue; }   /* a gap in it is a space */
+            if (ch == ' ' || !ch) { sp = n > 0; continue; }
+            if (ch >= 0x80 && !(ch = a_unicode((int)ch))) continue;   /* the page's codes, as the server's UTF-8 */
+            if (sp) { s_link_words[n++] = ' '; sp = 0; }
+            if (ch < 0x80) s_link_words[n++] = (char)ch;
+            else if (ch < 0x800) { s_link_words[n++] = (char)(0xC0 | ch >> 6); s_link_words[n++] = (char)(0x80 | (ch & 63)); }
+            else { s_link_words[n++] = (char)(0xE0 | ch >> 12); s_link_words[n++] = (char)(0x80 | ((ch >> 6) & 63)); s_link_words[n++] = (char)(0x80 | (ch & 63)); }
+        }
+        s_link_words[n] = 0;
+    }
     push_history();
+    s_following = 1;
     go(url);
+    s_following = 0;
+}
+
+typedef struct {
+    char url[PAGE_HREF_MAX + 16], title[64], who[48];
+    int top, sel, raw_ok, raw_html, secure, checked, pq, hist_n, posted;
+    u32 raw_len;
+    ConnInfo conn;
+} TabNote;
+
+
+/* The front tab, into the store. */
+static void tab_save(void)
+{
+    static TabNote t;
+    int id = s_slot[s_cur] * 2 + 1;
+    copy_s(t.url, s_pg.url, sizeof t.url);
+    copy_s(t.title, s_pg.title, sizeof t.title);
+    copy_s(t.who, s_pg.who, sizeof t.who);
+    t.top = s_top; t.sel = s_sel;
+    t.raw_len = s_raw_len; t.raw_ok = s_raw_ok; t.raw_html = s_raw_html;
+    t.secure = s_pg.secure; t.checked = s_pg.checked; t.pq = s_pg.pq; t.conn = s_pg.conn;
+    t.hist_n = s_hist_n; t.posted = s_posted;
+    A->tabs_write(id, 0, (const u8 *)&t, sizeof t);
+    A->tabs_write(id, sizeof t, (const u8 *)s_hist, sizeof s_hist);
+    copy_s(s_ttl[s_cur], s_pg.title[0] ? s_pg.title : s_pg.url, sizeof s_ttl[0]);
+}
+
+/* Tab pos to the front: its page drawn again from what was kept. */
+static void tab_load(int pos)
+{
+    static TabNote t;
+    int id = s_slot[pos] * 2 + 1;
+    s_cur = pos;
+    s_typing = -1; s_choosing = -1; s_editing = 0; s_finding = 0;
+    s_cert_shown = 0;
+    script_none();
+    if (A->tabs_read(id, 0, (u8 *)&t, sizeof t) != sizeof t) {     /* a new one */
+        s_hist_n = 0; s_raw_ok = 0; s_raw_len = 0; s_posted = 0;
+        home();
+        return;
+    }
+    A->tabs_read(id, sizeof t, (u8 *)s_hist, sizeof s_hist);
+    s_hist_n = t.hist_n;
+    s_raw_len = t.raw_len; s_raw_ok = t.raw_ok; s_raw_html = t.raw_html; s_posted = t.posted;
+    if (t.url[0] == 'f' && t.url[1] == 'l') {                        /* one of mine: made again */
+        if (t.url[7] == 'b') marks_page(); else home();
+    } else if (t.raw_ok) {
+        web_replay(&s_pg, s_slot[pos] * 2, t.raw_len, t.raw_html, 0);
+        copy_s(s_pg.url, t.url, sizeof s_pg.url);
+        if (!s_pg.title[0]) copy_s(s_pg.title, t.title, sizeof s_pg.title);
+        copy_s(s_pg.who, t.who, sizeof s_pg.who);
+        s_pg.secure = t.secure; s_pg.checked = t.checked; s_pg.pq = t.pq; s_pg.conn = t.conn;
+        A->wire("[browzer] tab: drawn again from what was kept\n");
+    } else {
+        A->wire("[browzer] tab: not kept whole, fetched again\n");
+        go(t.url);
+    }
+    s_top = t.top < s_pg.lines ? t.top : 0;
+    s_sel = t.sel <= s_pg.nlinks ? t.sel : 0;
+}
+
+static void tab_new(void)
+{
+    if (s_ntab >= TABS) { say("Six tabs is all there is room for. x closes one.", C_ACCENT); return; }
+    tab_save();
+    s_cur = s_ntab++;
+    A->tabs_write(s_slot[s_cur] * 2, 0, 0, 0);
+    A->tabs_write(s_slot[s_cur] * 2 + 1, 0, 0, 0);
+    s_ttl[s_cur][0] = 0;
+    tab_load(s_cur);
+}
+
+static void tab_close(int pos)
+{
+    int slot = s_slot[pos], i, front = pos == s_cur;
+    if (s_ntab < 2) { say("The last tab stays. esc leaves browzer.", C_DIM); return; }
+    if (!front) tab_save();
+    A->tabs_write(slot * 2, 0, 0, 0);
+    A->tabs_write(slot * 2 + 1, 0, 0, 0);
+    for (i = pos; i < s_ntab - 1; i++) { s_slot[i] = s_slot[i + 1]; copy_s(s_ttl[i], s_ttl[i + 1], sizeof s_ttl[0]); }
+    s_slot[s_ntab - 1] = slot;           /* its place, free for the next new one */
+    s_ntab--;
+    if (front) tab_load(pos < s_ntab ? pos : s_ntab - 1);
+    else if (pos < s_cur) s_cur--;
+}
+
+static void tab_to(int pos)
+{
+    if (pos == s_cur || pos < 0 || pos >= s_ntab) return;
+    tab_save();
+    tab_load(pos);
 }
 
 static void back(void)
@@ -2233,6 +2956,10 @@ static void pick(int dir)
         s_top = ln - s_vh / 3;
         if (s_top < 0) s_top = 0;
     }
+    {                                    /* a box to write in: typing starts at once */
+        PageField *f = field_of(s_sel);
+        if (f && (f->kind == FK_TEXT || f->kind == FK_PASSWORD || f->kind == FK_AREA)) s_typing = (int)(f - s_pg.fields);
+    }
 }
 
 static void scroll(int by)
@@ -2248,6 +2975,44 @@ static void scroll(int by)
     }
 }
 
+/* The keys that move the page: 1 if k was one, and the page has moved. */
+static int page_key(int k)
+{
+    if (k == UK_HOME) { s_top = 0; s_sel = 0; return 1; }
+    k = k == UK_UP ? -1 : k == UK_DOWN ? 1 : k == UK_PGUP ? 1 - s_vh : k == UK_PGDN ? s_vh - 1 : k == UK_END ? s_pg.lines : 0;
+    if (k) scroll(k);
+    return k;
+}
+
+/* While a picture comes (web.c's web_read asks between its pieces): the
+ * keys that move the page move it at once, and it is drawn.  Any other
+ * key waits for the picture to be in, as it did, and so does every key
+ * after it; Esc stops the picture (1) and is the main loop's to read. */
+static int keys_meanwhile(void)
+{
+    int k;
+    if (s_key_back >= 0 || s_finding || s_send_armed || s_tabmode || save_active()) return 0;
+    k = ui_key();
+    if (k < 0) return 0;
+    if (!page_key(k)) { s_key_back = k; s_key_back_mods = s_ui_mods; return k == UK_ESC; }
+    draw();
+    A->wire("[browzer] moved while a picture came\n");
+    return 0;
+}
+
+/* Ctrl+S: the link picked (not a form's box), or else the page itself
+ * -- or the sound that came instead of one -- for save.c. */
+static void save_this(void)
+{
+    char u[PAGE_HREF_MAX + 16];
+    const char *h = s_sel && !field_of(s_sel) ? page_href(&s_pg, s_sel - 1) : 0;
+    if (!h || (h[0] == 'f' && h[1] == 'l')) h = s_pg.url;   /* flopos:node: only for scripts */
+    if (!url_resolve(s_pg.url, h, u, sizeof u)) u[0] = 0;
+    save_open(u);
+}
+/* save.c's: a line in the status line, shown at once. */
+void browzer_say(const char *t, u8 col) { say(t, col); progress(); }
+
 void browzer_run(const char *start)
 {
     int k;
@@ -2255,7 +3020,12 @@ void browzer_run(const char *start)
     term_win_open(term_cols(), term_rows());
     s_w = term_win_width();
     s_h = term_win_height();
-    s_vh = s_h - 6;
+    s_vh = s_h - 7;                     /* frame, address, rule; rule, status, keys, frame */
+    {                                    /* a cell's pixels, for the pictures */
+        int px = A->win_picture ? A->win_picture(0, 0, 0, 0, 0) : 0;
+        if ((px >> 16) >= s_w && (px & 0xFFFF) >= s_h) { pic_cw = (px >> 16) / s_w; pic_ch = (px & 0xFFFF) / s_h; }
+        pic_maxh = (s_vh - 2) * pic_ch;
+    }
 
     if (!s_ready) {
         s_pg.cells = s_cells;
@@ -2297,26 +3067,54 @@ void browzer_run(const char *start)
          * look idle, and the HUD's 'Thunking counts it so. */
         static u32 drawn_at;
         static int stale = 1;
+        static u32 pic_t0, pic_laid_at, pic_laid_ms;   /* laying out for a picture: when, and how long with its drawing */
+        static int pic_timing;
+        /* Waiting for a key: what the line says is no longer going on.  A
+         * second's grace, so a page that keeps fetching does not flicker. */
+        if (s_pg.note_col == C_BUSY && A->ms() - s_busy_at >= 1000) s_pg.note_col = C_DIM;
         if (stale || A->ms() - drawn_at >= 100) { draw(); drawn_at = A->ms(); stale = 0; }
+        if (pic_timing) { pic_laid_at = A->ms(); pic_laid_ms = pic_laid_at - pic_t0; pic_timing = 0; }
         k = ui_key();
         if (k < 0) {
             static u32 loads_seen, due;
             music_feed();
             if (s_loads != loads_seen) { loads_seen = s_loads; due = A->ms() + (u32)s_pg.refresh * 1000u; stale = 1; }
-            if (refresh_wanted() && !s_editing && s_typing < 0 && s_choosing < 0 && !s_leave_armed &&
+            if (refresh_wanted() && !s_hush && !web_stopped() && !s_editing && s_typing < 0 && s_choosing < 0 && !s_leave_armed &&
                 (s32)(A->ms() - due) >= 0)
                 refresh_page();
-            if (!s_editing && s_typing < 0 && s_choosing < 0 && !s_leave_armed) {
+            if (!s_editing && s_typing < 0 && s_choosing < 0 && !s_leave_armed && !s_hush) {
                 const char *to;
                 u32 lines_were = (u32)s_pg.lines;
                 script_tick(&s_pg);
                 if ((u32)s_pg.lines != lines_were) stale = 1;
+                {
+                    /* A picture came: the page is laid out again. On a long page that
+                     * takes seconds, so the pictures that come meanwhile share one
+                     * laying out: the next is due after twice what the last one took. */
+                    static u32 pic_loads;
+                    static int owed;
+                    int came;
+                    if (s_loads != pic_loads) { pic_loads = s_loads; owed = 0; pic_laid_ms = 0; }
+                    web_meanwhile = keys_meanwhile;
+                    came = s_loading ? 0 : pic_next(&s_pg, pic_maxh, pics_room() ? s_dl : 0, DL_MAX);
+                    web_meanwhile = 0;
+                    if (came == 3) stale = 1;          /* drawn into the box kept for it: no laying out */
+                    else if (came) owed = 1;
+                    else web_rest();     /* nothing left to fetch: the connection kept is hung up when it has idled */
+                    if (owed && (!came || (came == 1 && A->ms() - pic_laid_at >= 2 * pic_laid_ms))) {
+                        pic_t0 = A->ms(); pic_timing = 1;
+                        script_relayout(&s_pg);
+                        owed = 0; stale = 1;
+                    }
+                }
                 if ((to = script_go()) != 0) { push_history(); go(to); stale = 1; }
             }
             main_pump(0);
             continue;
         }
         stale = 1;
+
+        if (save_active()) { save_key(k); continue; }   /* Ctrl+S: choosing where */
 
         if (s_choosing >= 0) {           /* up and down through a list      */
             PageField *f = &s_pg.fields[s_choosing];
@@ -2337,12 +3135,26 @@ void browzer_run(const char *start)
             PageField *f = &s_pg.fields[s_typing];
             int was = s_typing;
             if (k == UK_ESC) { s_typing = -1; script_changed(&s_pg, was); }
-            else if (k == UK_TAB) { s_typing = -1; script_changed(&s_pg, was); pick(+1); }
+            else if (k == UK_TAB || k == UK_BTAB) { s_typing = -1; script_changed(&s_pg, was); pick(k == UK_TAB ? +1 : -1); }
+            else if (k == UK_UP || k == UK_DOWN || k == UK_PGUP || k == UK_PGDN) {   /* the page moves; the box stays picked */
+                s_typing = -1; script_changed(&s_pg, was);
+                scroll(k == UK_UP ? -1 : k == UK_DOWN ? 1 : k == UK_PGUP ? -(s_vh - 1) : s_vh - 1);
+            }
             else if (k == UK_BKSP) unchar(f);
-            else if (k == UK_ENTER) {
-                if (f->kind == FK_AREA) type_char(f, '\n');
+            else if (s_ui_mods & M_CTRL) {                   /* ctrl-enter sends; ctrl-v pastes; other ctrl keys, nothing */
+                if (k == UK_ENTER) { s_typing = -1; script_changed(&s_pg, was); submit(f); }
+                else if (k == 'v' || k == 'V') {
+                    static char got[4100];
+                    const char *t = got;
+                    int c;
+                    A->clip_get(got, (int)sizeof got);
+                    while ((c = a_ch_next(&t)) && type_char(f, c == '\n' && f->kind != FK_AREA ? ' ' : c == '\t' ? ' ' : c)) { }
+                    page_field_show(&s_pg, s_typing);
+                }
+            } else if (k == UK_ENTER) {
+                if (f->kind == FK_AREA) { type_char(f, '\n'); page_field_show(&s_pg, s_typing); }
                 else { s_typing = -1; script_changed(&s_pg, was); submit(f); }
-            } else type_char(f, k);
+            } else { type_char(f, k); page_field_show(&s_pg, s_typing); }
             continue;
         }
 
@@ -2379,7 +3191,10 @@ void browzer_run(const char *start)
             } else if (ctrl && (k == 'x' || k == 'X')) {
                 edit_copy(); edit_cut_sel();
             } else if (ctrl && (k == 'v' || k == 'V')) {
-                edit_cut_sel(); edit_insert(s_clip, s_clip_len);
+                static char got[PAGE_HREF_MAX];
+                int n = A->clip_get(got, (int)sizeof got), j, o = 0;
+                for (j = 0; j < n; j++) if ((u8)got[j] >= 32) got[o++] = got[j];   /* one line: no line ends */
+                edit_cut_sel(); edit_insert(got, o);
             } else if (k == UK_LEFT || k == UK_RIGHT) {
                 int dir = k == UK_LEFT ? -1 : 1, a = s_edit_anc < s_edit_cur ? s_edit_anc : s_edit_cur;
                 int b = s_edit_anc < s_edit_cur ? s_edit_cur : s_edit_anc;
@@ -2417,23 +3232,44 @@ void browzer_run(const char *start)
             continue;
         }
 
+        if (s_tabmode) {                 /* Shift-T: left and right pick, enter opens */
+            if (k == UK_LEFT && s_tabpick > 0) s_tabpick--;
+            else if (k == UK_RIGHT && s_tabpick < s_ntab) s_tabpick++;
+            else if (k == UK_ENTER) {
+                s_tabmode = 0;
+                if (s_tabpick == s_ntab) tab_new(); else tab_to(s_tabpick);
+            } else if (k == 'n' || k == 'N') { s_tabmode = 0; tab_new(); }
+            else if ((k == 'x' || k == 'X' || k == UK_DEL) && s_tabpick < s_ntab) {
+                tab_close(s_tabpick);
+                if (s_tabpick > s_ntab) s_tabpick = s_ntab;
+            } else if (k == UK_ESC || k == 'T' || k == 't') s_tabmode = 0;
+            continue;
+        }
         if (k != 'd') s_del_armed = 0;
         if (k != 'n' && k != 'N') s_find_said = 0;
-        if (k == UK_ESC && hit_shown()) { s_hit_line = -1; say("", C_DIM); continue; }   /* esc: the lights off first */
+        save_told(1);
+        if (k == UK_ESC && hit_shown()) { s_hush = 1; s_hit_line = -1; say("", C_DIM); continue; }   /* esc: the lights off first */
         switch (k) {
-        case UK_ESC: case 'q':
+        case UK_ESC:                     /* once: stop everything the page does, and stay */
+            if (!s_hush) {
+                s_hush = 1;
+                pic_halt();
+                A->wire("[browzer] esc: the page starts nothing by itself\n");
+                say("Stopped. \1esc\1 again leaves.", C_DIM);
+                break;
+            }
+            __attribute__((fallthrough));    /* twice: to leave */
+        case 'q':
             s_leave_armed = 1;
             say("Leave browzer? \1y\1 leaves; any other key stays.", C_ACCENT);
             break;
-        case UK_UP:    scroll(-1); break;
-        case UK_DOWN:  scroll(+1); break;
-        case UK_PGUP:  scroll(-(s_vh - 1)); break;
-        case UK_PGDN: case ' ': scroll(s_vh - 1); break;
-        case UK_HOME:  s_top = 0; s_sel = 0; break;
-        case UK_END:   scroll(s_pg.lines); break;
+        case 'c':      cert_show(); break;
+        case 'T':      s_tabmode = 1; s_tabpick = s_cur;                 /* Shift-T: the tabs */
+                       copy_s(s_ttl[s_cur], s_pg.title[0] ? s_pg.title : s_pg.url, sizeof s_ttl[0]); break;
+        case ' ':      if (on_tick()) follow(); else scroll(s_vh - 1); break;   /* else as page down */
         case UK_TAB:   pick(+1); break;
         case UK_BTAB:  pick(-1); break;
-        case UK_ENTER: follow(); break;
+        case UK_ENTER: if (on_tick()) say("\1space\1 ticks it.", C_DIM); else follow(); break;
         case UK_BKSP: case UK_LEFT: back(); break;
         case 'g': edit_start(); break;
         case '/': s_finding = 1; s_find_len = 0; break;
@@ -2444,20 +3280,38 @@ void browzer_run(const char *start)
                       u[i] = 0; go(u); } break;
         case 'h': push_history(); home(); break;
         case 's':
-            if (s_music) { music_stop(); say("The music has stopped.", C_DIM); }
+            if (s_music) { music_stop(); say("The music has stopped.", C_DIM); A->wire("[browzer] s: the music stopped\n"); }
+            else {                       /* what browzer handed to the music player */
+                PlayerNow pn;
+                A->player_now(&pn);
+                if (pn.state && pn.kind == 2) { A->player_key(PLAYER_STOP, 0); say("The music has stopped.", C_DIM); }
+            }
             break;
         case 'b': mark_this(); break;
+        case UK_SAVE: save_this(); break;   /* Ctrl+S: the link, or the page, into the inventory */
         case 'j':                        /* scripts on this site: on, or off again */
             if (!script_state()) { say("This page has no scripts for j to run.", C_DIM); A->wire("[script] no scripts for j to run\n"); break; }
             if (s_pg.url[0] && s_pg.url[0] != 'f') {
                 char u[PAGE_HREF_MAX + 16]; int i;
-                script_site_toggle(&s_pg);
+                if (!script_site_toggle(&s_pg)) { say("SITES.TXT is full: j off on another site makes room.", C_ACCENT); break; }
                 for (i = 0; s_pg.url[i]; i++) u[i] = s_pg.url[i];
                 u[i] = 0;
+                if (s_posted && s_raw_ok && url_parse(u, &s_jurl)) {   /* a form's answer: drawn again from what came, not sent again */
+                    static ConnInfo cn;
+                    int sec = s_pg.secure, chk = s_pg.checked, pq = s_pg.pq, st = s_pg.status;
+                    cn = s_pg.conn;
+                    web_replay(&s_pg, s_slot[s_cur] * 2, s_raw_len, s_raw_html, &s_jurl);
+                    s_pg.secure = sec; s_pg.checked = chk; s_pg.pq = pq; s_pg.status = st; s_pg.conn = cn;
+                    s_top = 0; s_sel = 0;
+                    break;
+                }
                 go(u);
             }
             break;
-        case 'm': push_history(); marks_page(); s_top = 0; s_sel = 0; break;
+        case 'm':                        /* the bookmarks; m again, back where you were */
+            if (on_marks_page()) back();
+            else { push_history(); marks_page(); s_top = 0; s_sel = 0; }
+            break;
         case 'p': case 'd':
             if (on_marks_page()) mark_change(k);
             break;
@@ -2473,7 +3327,7 @@ void browzer_run(const char *start)
                 A->conn_check(1);
             }
             break;
-        default: break;
+        default: (void)page_key(k); break;   /* up, down, page up and down, home, end */
         }
     }
 }
@@ -2505,8 +3359,10 @@ int app_main(const Api *api, int argc, char **argv)
     if (fetch) {
         if (n) http_fetch(start);
         else { A->colour(A_TEXT); A->print("Fetch what?  browzer fetch example.com"); A->newline(); }
+        web_hang_up();
         return 0;
     }
     browzer_run(start);
+    web_hang_up();                       /* the connection kept for the next page: closed on leaving */
     return 0;
 }

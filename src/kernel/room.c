@@ -44,9 +44,13 @@ static int s_irq_depth;
 static const char *s_why = "";
 
 static u32 s_door_fn, s_door_buf, s_door_cap;   /* browzer's, for this task */
+static u32 s_more;                       /* bytes lent to the app (room_more): spoken for from the asking to the last wipe */
+static u8  s_busy;                       /* inside room_open or room_more: neither starts inside the other */
+int g_room_lent;                         /* the lent pages are in the directory */
 
 const char *room_why(void) { return s_why; }
 int room_current(void) { return s_current; }
+int room_loaded(void) { return s_loaded; }
 
 static void flush(void)
 {
@@ -86,13 +90,33 @@ void room_back(int was)
     s_current = 1;
 }
 
+/* Test builds: how much of its heap and stack the scripts wrote to, said
+ * whenever a loaded room goes: the pages' dirty bits. */
+#if defined(FLOPOS_AB) || defined(FLOPOS_TEST)
+static void used(void)
+{
+    RoomHeader *h = (RoomHeader *)ROOM_BASE;
+    u32 a, n = 0, top = 0, st = 0;
+    if (!s_loaded) return;
+    for (a = h->bss_end; a < ROOM_SONG; a += 4096)
+        if (s_pt[(a - ROOM_BASE) >> 12] & 0x40u) { n++; top = a + 4096 - h->bss_end; }
+    for (a = ROOM_STACK; a < ROOM_GAP2; a += 4096) if (s_pt[(a - ROOM_BASE) >> 12] & 0x40u) st++;
+    serial_printf("[room] heap: %u KB written to, the highest %u KB up, of %u KB; stack %u KB of %u KB\n",
+                  n * 4, top >> 10, (ROOM_SONG - h->bss_end) >> 10, st * 4, ROOM_STACK_SIZE >> 10);
+}
+#else
+#define used() ((void)0)
+#endif
+
 /* The app has gone (left or was closed): the room goes with it. */
 void room_drop(void)
 {
     if (s_current || s_in_task) map(0);
+    used();
     s_current = 0;
     s_in_task = 0;
     s_loaded = 0;
+    s_busy = 0;                          /* closed inside room_open or room_more: that call is over */
 }
 
 static int memory_for_room(void)
@@ -101,26 +125,28 @@ static int memory_for_room(void)
     return !heap_is_low() && top >= ROOM_END;
 }
 
-int room_open(void)
+static __attribute__((noinline)) int open_room(void)
 {
     FsFile f;
     RoomHeader *h = (RoomHeader *)ROOM_BASE;
     u32 i;
     if (s_loaded) return 1;
+    if (s_more) { s_why = "the script room is busy"; return 0; }   /* lent to the app (room_more) */
     if (!wall_on()) { s_why = "this machine cannot keep scripts apart from the rest (no 4 MB pages)"; return 0; }
     if (!memory_for_room()) { s_why = "scripts need 31 MB of memory; this machine has less"; return 0; }
     if (!fs_mount() || !fs_find("ROOM.BIN", &f)) { s_why = "ROOM.BIN is not on the floppy"; return 0; }
+    player_room_back();                  /* what the music player was lent of this memory (a song in ROOM_SONG stays) */
     map(0);
     {
         const char *why = "";
-        int got = load_packed(&f, (u8 *)ROOM_BASE, ROOM_GAP1 - ROOM_BASE, &why);   /* packed or not */
+        int got = load_packed(&f, (u8 *)ROOM_BASE, ROOM_SONG - ROOM_BASE, &why);   /* packed or not */
         if (got < 0) { s_why = "ROOM.BIN did not load"; serial_printf("[room] ROOM.BIN: %s\n", why); return 0; }
         if (got < (int)sizeof(RoomHeader)) { s_why = "ROOM.BIN is not the script room"; return 0; }
         f.size = (u32)got;
     }
     if (h->magic[0] != 'F' || h->magic[4] != 'R' || h->magic[7] != 'M' || h->version != ROOM_VERSION ||
         h->load_addr != ROOM_BASE || (h->ro_end & 0xFFF) || h->ro_end < ROOM_BASE || h->ro_end > h->image_end ||
-        h->image_end > h->bss_end || h->bss_end > ROOM_GAP1 || h->entry < ROOM_BASE || h->entry >= h->ro_end ||
+        h->image_end > h->bss_end || h->bss_end > ROOM_SONG || h->entry < ROOM_BASE || h->entry >= h->ro_end ||
         h->guard < h->ro_end || h->guard > h->bss_end - 4) {
         s_why = "ROOM.BIN is not the script room";
         return 0;
@@ -133,10 +159,11 @@ int room_open(void)
     }
     s_entry = h->entry;
     s_ro_end = h->ro_end;
-    /* The pages: code read-only; the gaps not there; the rest the room's. */
+    /* The pages: code read-only; the gaps and the music player's megabyte
+     * not there; the rest the room's. */
     for (i = 0; i < 1024 * ROOM_PAGES; i++) {
         u32 a = ROOM_BASE + i * 4096u;
-        if (a >= ROOM_END || a == ROOM_GAP1 || a == ROOM_GAP2) s_pt[i] = 0;   /* past its end: not there */
+        if (a >= ROOM_END || (a >= ROOM_SONG && a <= ROOM_GAP1) || a == ROOM_GAP2) s_pt[i] = 0;   /* past its end: not there */
         else if (a < s_ro_end) s_pt[i] = a | 5u;          /* present, user, read-only */
         else s_pt[i] = a | 7u;                            /* present, user, writable  */
     }
@@ -145,18 +172,94 @@ int room_open(void)
     return 1;
 }
 
+__attribute__((optimize("Os"))) int room_open(void)
+{
+    int r;
+    if (s_busy) { s_why = "the script room is busy"; return 0; }
+    s_busy = 1;
+    r = open_room();
+    s_busy = 0;
+    return r;
+}
+
+/* ---- the room's memory, lent to the app -----------------------------------
+ * While no page runs scripts the room's 7 MB stand idle, and the app may
+ * borrow them (Api.more): browzer keeps a song there that is too big for
+ * its own memory.  There are never two owners: the room cannot be loaded
+ * while any of it is lent, a room at work and a big song of the music
+ * player's are never taken from, and what is lent is wiped when it is
+ * handed over and again when it comes back.  The pages past what is lent,
+ * to the room's end and the megabyte above it, are the system's alone, so
+ * reaching past the end closes the app as reaching anywhere else does. */
+_Static_assert(APP_MORE_BASE == ROOM_BASE && APP_MORE_MAX == ROOM_SIZE, "what an app borrows (more) is the room's memory");
+u32 room_lent(void) { return s_more; }
+
+/* The directory, changed in one piece (the music player's turn must find
+ * it whole): the first n bytes the app's and the rest, to 32 MB, the
+ * system's alone; or, n 0, all of it the room's own again. */
+static __attribute__((noinline, optimize("Os"))) void lend(u32 n)
+{
+    u32 f = irq_save(), i;
+    g_room_lent = n != 0;
+    if (!n) map(0);
+    else {
+        for (i = 0; i < 1024 * ROOM_PAGES; i++) s_pt[i] = (ROOM_BASE + i * 4096u) | (i * 4096u < n ? 7u : 3u);
+        for (i = 0; i < ROOM_PAGES; i++) wall_pdir()[(ROOM_BASE >> 22) + i] = (u32)&s_pt[i * 1024] | 7u;
+        flush();
+    }
+    irq_restore(f);
+}
+
+/* n bytes for the app, at ROOM_BASE, all zero; more than it has keeps
+ * what is there; 0 gives it all back.  How many it has now; 0: this
+ * machine cannot lend any; 1: a page's scripts or a big song have them.
+ * Wiped a piece at a time, the screen drawn between. */
+__attribute__((optimize("Os"))) u32 room_more(u32 n)
+{
+    u32 had = s_more, at = had, k;
+    int was;
+    if (s_busy) return 1;
+    if (n) {
+        if (!wall_on() || !memory_for_room()) return 0;
+        n = n > ROOM_SIZE ? ROOM_SIZE : (n + 4095u) & ~4095u;
+        if (n <= had) return had;
+        if (s_in_task || s_current) return 1;
+        s_more = n;                      /* spoken for, before the player's next turn can ask */
+        if (player_big()) { s_more = had; return 1; }
+        used();
+        s_loaded = 0;                    /* an idle room is unloaded: the app's own, and it asked */
+    } else {
+        if (!had) return 0;
+        lend(0);                         /* out of the app's reach first */
+        at = 0; n = had;
+    }
+    s_busy = 1;
+    was = busy_share(60);
+    for (; at < n; at += k) {
+        k = n - at > 0x40000u ? 0x40000u : n - at;
+        memset32((void *)(ROOM_BASE + at), 0, k / 4);
+        busy_breathe();
+    }
+    busy_share(was);
+    if (at == had) n = 0;                /* that was all of it, given back */
+    else lend(n);
+    s_more = n;
+    s_busy = 0;
+    return n;
+}
+
 /* Is [at, at+len) the room's own writable memory? */
 static int room_writable(u32 at, u32 len)
 {
     if (at < s_ro_end || at > ROOM_END || len > ROOM_END - at) return 0;
-    if (at < ROOM_GAP1 + 4096u && at + len > ROOM_GAP1) return 0;
+    if (at < ROOM_GAP1 + 4096u && at + len > ROOM_SONG) return 0;
     if (at < ROOM_GAP2 + 4096u && at + len > ROOM_GAP2) return 0;
     return 1;
 }
 static int room_readable(u32 at, u32 len)
 {
     if (at < ROOM_BASE || at > ROOM_END || len > ROOM_END - at) return 0;
-    if (at < ROOM_GAP1 + 4096u && at + len > ROOM_GAP1) return 0;
+    if (at < ROOM_GAP1 + 4096u && at + len > ROOM_SONG) return 0;
     if (at < ROOM_GAP2 + 4096u && at + len > ROOM_GAP2) return 0;
     return 1;
 }
@@ -194,7 +297,7 @@ int room_task(const u8 *task, u32 len, u8 *answer, u32 cap, u32 ms, u32 door_fn,
     s_in_task = 0;
     g_irq_depth = s_irq_depth;
     sti();
-    if (r == 0xFFFFFFFFu) { s_loaded = 0; return -1; }
+    if (r == 0xFFFFFFFFu) { used(); s_loaded = 0; return -1; }
     if (r > cap) r = cap;
     for (i = 0; i < r; i++) answer[i] = ((u8 *)ROOM_MAIL)[i];
     return (int)r;
@@ -245,4 +348,5 @@ void room_fault(Regs *r, const char *what)
 void room_tick(Regs *r)
 {
     if (s_current && (r->cs & 3) == 3 && (s32)(ms_now() - s_deadline) > 0) stop("it ran past its time, and the system stopped it");
+    if (s_current && (r->cs & 3) == 3 && (g_esc_hit || serial_esc())) stop("Esc stopped it");
 }

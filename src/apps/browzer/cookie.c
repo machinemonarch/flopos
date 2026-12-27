@@ -19,6 +19,7 @@
  * ===========================================================================
  */
 #include "web.h"
+#pragma GCC optimize("Os")       /* small over fast: a few lines an answer, the network is the wait */
 
 #define JAR 32
 typedef struct {

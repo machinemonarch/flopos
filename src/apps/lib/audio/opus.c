@@ -28,7 +28,7 @@
  * puts back the pitch, and a de-emphasis filter the low end.
  *
  * Mono: a stereo frame's two spectra are added before the transform (it is
- * linear), so there is one transform.  With half set it works at 24 kHz,
+ * linear), so there is one transform; in stereo, each side has its own.  With half set it works at 24 kHz,
  * as the other decoders do: the lower half of the spectrum, half-size
  * transforms, the post-filter and de-emphasis made for the lower rate.
  *
@@ -271,9 +271,10 @@ static struct {
     u32 seed;
     int pf_t, pf_t_old, pf_set, pf_set_old;      /* the post-filter: period, tap set */
     float pf_g, pf_g_old;
-    float syn[HIST + OUTN];                      /* past output, then this frame's */
-    float tail[OV];                              /* the last block's falling edge  */
-    float de_m, de_x;                            /* de-emphasis' memory            */
+    float syn[2][HIST + OUTN];                   /* past output, then this frame's: each side */
+    float tail[2][OV];                           /* the last block's falling edge  */
+    float de_m[2], de_x[2];                      /* de-emphasis' memory            */
+    int two;                                     /* stereo: left and right by turns */
     float window[OV];                            /* the rising edge, at the rate in use */
     int ov;                                      /* its length                     */
 } S;
@@ -496,23 +497,43 @@ static void renormalise(float *x, int n, float gain)
 }
 
 /* The pulses' index into a vector (4.3.4.2).  U(n, k) -- vectors of n
- * numbers with k pulses whose first is positive, roughly -- is worked out
- * a row at a time instead of kept in a 5 KB table: u[k] holds U(n, k) for
- * the n in hand, and steps down a row as n does. */
-static u32 s_u[260];
+ * numbers with k pulses whose first is positive, roughly -- comes from a
+ * table worked out once: each row n only as far as it fits in 32 bits,
+ * which is as far as a stream may reach (the encoder splits a band whose
+ * count would not fit).  About 10 KB, against building rows anew for
+ * every band. */
+#define PV_N 176
+#define PV_K 259
+static u32 s_pv[2600];
+static u16 s_pv_at[PV_N + 1], s_pv_k[PV_N + 1];   /* where row n starts; its last k */
+static void pv_table(void)
+{
+    static u64 row[PV_K + 1];
+    u32 at = 0;
+    int n, j;
+    row[0] = 0;
+    for (j = 1; j <= PV_K; j++) row[j] = 2u * (u64)j - 1;   /* U(2, j) = 2j - 1 */
+    for (n = 2; n <= PV_N; n++) {
+        if (n > 2) {                     /* U(n, j) = U(n-1, j) + U(n, j-1) + U(n-1, j-1) */
+            u64 old_prev = row[0];
+            row[0] = 0;
+            for (j = 1; j <= PV_K; j++) { u64 old = row[j]; row[j] = old + row[j - 1] + old_prev; old_prev = old; if (row[j] >> 32) row[j] = 1ull << 32; }
+        }
+        s_pv_at[n] = (u16)at;
+        for (j = 0; j <= PV_K && !(row[j] >> 32) && at < sizeof s_pv / sizeof *s_pv; j++) s_pv[at++] = (u32)row[j];
+        s_pv_k[n] = (u16)(j - 1);
+    }
+}
+
 static int pulse_vector(Rd *d, int *y, int n, int k)
 {
-    u32 *u = s_u, i, p, q;
-    int m, j, s, k0, val, yy = 0;
-    if (k + 2 > (int)(sizeof s_u / sizeof *s_u)) { for (j = 0; j < n; j++) y[j] = 0; return 0; }
-    /* U(2, j) = 2j - 1, then up to n: U(m+1, j) = U(m, j) + U(m+1, j-1) + U(m, j-1). */
-    u[0] = 0;
-    for (j = 1; j <= k + 1; j++) u[j] = 2u * (u32)j - 1;
-    for (m = 2; m < n; m++) {
-        u32 old_prev = u[0];
-        u[0] = 0;
-        for (j = 1; j <= k + 1; j++) { u32 old = u[j]; u[j] = old + u[j - 1] + old_prev; old_prev = old; }
-    }
+    static int ready;
+    const u32 *u;
+    u32 i, p, q;
+    int j, s, k0, val, yy = 0;
+    if (!ready) { pv_table(); ready = 1; }
+    if (n < 2 || n > PV_N || k + 1 > s_pv_k[n]) { for (j = 0; j < n; j++) y[j] = 0; return 0; }   /* no stream asks this */
+    u = s_pv + s_pv_at[n];
     i = rd_uint(d, u[k] + u[k + 1]);
     while (n > 2) {
         if (k >= n) {
@@ -540,19 +561,8 @@ static int pulse_vector(Rd *d, int *y, int n, int k)
         }
         *y++ = val;
         yy += val * val;
-        /* down a row: U(n-1, j) = U(n, j) - U(n, j-1) - U(n-1, j-1) */
-        n--;
-        {
-            u32 prev_new = n == 0 ? 1 : 0;
-            u32 prev_old = u[0];
-            u[0] = prev_new;
-            for (j = 1; j <= k + 1; j++) {
-                u32 old = u[j];
-                u[j] = old - prev_old - prev_new;
-                prev_old = old;
-                prev_new = u[j];
-            }
-        }
+        n--;                             /* down a row: same k or fewer, so it fits */
+        u = s_pv + s_pv_at[n];
     }
     /* the last two numbers */
     p = 2u * (u32)k + 1;
@@ -719,10 +729,10 @@ static void theta(Band *bd, Split *sp, int N, int *b, int B, int B0, int LM, int
         }
         itheta = (int)((u32)itheta * 16384 / (u32)qn);
     } else if (stereo) {
-        /* Read, but not done: the right channel upside down would cancel
-         * the left when the two are added for mono (libopus does the same
+        /* The right upside down: in mono read but not done, as it would
+         * cancel the left when the two are added (libopus does the same
          * for a mono output). */
-        if (*b > 2 << BITRES && bd->remaining > 2 << BITRES) (void)rd_bit(d, 2);
+        if (*b > 2 << BITRES && bd->remaining > 2 << BITRES) inv = rd_bit(d, 2) && S.two;
         itheta = 0;
     }
     sp->qalloc = (int)(rd_tell_frac(d) - tell);
@@ -1060,26 +1070,57 @@ static Cpx s_pre[FFTMAX * 2], s_post[FFTMAX * 2];   /* the DCT-IV's twiddles, fo
 static int s_pre_at[5];                          /* where each size's start         */
 static Cpx s_fa[FFTMAX], s_fb[FFTMAX];
 
+/* Each stage: p sub-transforms of n/p, then for each k their p results,
+ * turned by the twiddles (q k twstep stays under FFTMAX: q < p, k < n/p,
+ * and n twstep is FFTMAX), go through a p-point DFT written out by its
+ * symmetries -- for 2 and 4 only additions, for 3 and 5 a few products. */
+#define C3  0.86602540378f                       /* sin 60 */
+#define C51 0.30901699437f                       /* cos 72 */
+#define C52 (-0.80901699437f)                    /* cos 144 */
+#define S51 0.95105651630f                       /* sin 72 */
+#define S52 0.58778525229f                       /* sin 144 */
 static void fft(Cpx *out, const Cpx *in, int n, int stride, int twstep)
 {
-    int p = n % 4 == 0 && n != 8 ? 4 : n % 2 == 0 ? 2 : n % 3 == 0 ? 3 : 5, m = n / p, k, q, u;
+    int p = n % 4 == 0 && n != 8 ? 4 : n % 2 == 0 ? 2 : n % 3 == 0 ? 3 : 5, m = n / p, k, q;
     if (m == 1) { for (q = 0; q < p; q++) out[q] = in[q * stride]; }
     else for (q = 0; q < p; q++) fft(out + q * m, in + q * stride, m, stride * p, twstep * p);
     for (k = 0; k < m; k++) {
-        Cpx t[5];
-        for (q = 0; q < p; q++) {
-            Cpx a = out[k + q * m], w = s_tw[(q * k * twstep) % FFTMAX];
+        Cpx t[5], *o = out + k;
+        int tw = k * twstep;
+        t[0] = o[0];
+        for (q = 1; q < p; q++) {
+            Cpx a = o[q * m], w = s_tw[q * tw];
             t[q].r = a.r * w.r - a.i * w.i;
             t[q].i = a.r * w.i + a.i * w.r;
         }
-        for (u = 0; u < p; u++) {
-            Cpx s = { 0, 0 };
-            for (q = 0; q < p; q++) {
-                Cpx w = s_tw[(q * u * (FFTMAX / p)) % FFTMAX];
-                s.r += t[q].r * w.r - t[q].i * w.i;
-                s.i += t[q].r * w.i + t[q].i * w.r;
-            }
-            out[k + u * m] = s;
+        if (p == 2) {
+            o[0].r = t[0].r + t[1].r; o[0].i = t[0].i + t[1].i;
+            o[m].r = t[0].r - t[1].r; o[m].i = t[0].i - t[1].i;
+        } else if (p == 4) {                     /* w = -i */
+            float ar = t[0].r + t[2].r, ai = t[0].i + t[2].i, br = t[0].r - t[2].r, bi = t[0].i - t[2].i;
+            float cr = t[1].r + t[3].r, ci = t[1].i + t[3].i, dr = t[1].r - t[3].r, di = t[1].i - t[3].i;
+            o[0].r = ar + cr;     o[0].i = ai + ci;
+            o[2 * m].r = ar - cr; o[2 * m].i = ai - ci;
+            o[m].r = br + di;     o[m].i = bi - dr;          /* b - i d */
+            o[3 * m].r = br - di; o[3 * m].i = bi + dr;      /* b + i d */
+        } else if (p == 3) {                     /* w = -1/2 - i sin 60 */
+            float sr = t[1].r + t[2].r, si = t[1].i + t[2].i, dr = (t[1].r - t[2].r) * C3, di = (t[1].i - t[2].i) * C3;
+            float hr = t[0].r - 0.5f * sr, hi = t[0].i - 0.5f * si;
+            o[0].r = t[0].r + sr; o[0].i = t[0].i + si;
+            o[m].r = hr + di;     o[m].i = hi - dr;
+            o[2 * m].r = hr - di; o[2 * m].i = hi + dr;
+        } else {                                 /* 5: q and 5 - q meet the same cosine, opposite sines */
+            float s1r = t[1].r + t[4].r, s1i = t[1].i + t[4].i, d1r = t[1].r - t[4].r, d1i = t[1].i - t[4].i;
+            float s2r = t[2].r + t[3].r, s2i = t[2].i + t[3].i, d2r = t[2].r - t[3].r, d2i = t[2].i - t[3].i;
+            float ar = t[0].r + C51 * s1r + C52 * s2r, ai = t[0].i + C51 * s1i + C52 * s2i;
+            float br = t[0].r + C52 * s1r + C51 * s2r, bi = t[0].i + C52 * s1i + C51 * s2i;
+            float er = S51 * d1r + S52 * d2r, ei = S51 * d1i + S52 * d2i;   /* y1 = a - i e, y4 = a + i e */
+            float fr = S52 * d1r - S51 * d2r, fi = S52 * d1i - S51 * d2i;   /* y2 = b - i f, y3 = b + i f */
+            o[0].r = t[0].r + s1r + s2r; o[0].i = t[0].i + s1i + s2i;
+            o[m].r = ar + ei;     o[m].i = ai - er;
+            o[4 * m].r = ar - ei; o[4 * m].i = ai + er;
+            o[2 * m].r = br + fi; o[2 * m].i = bi - fr;
+            o[3 * m].r = br - fi; o[3 * m].i = bi + fr;
         }
     }
 }
@@ -1128,15 +1169,15 @@ static void transform_tables(void)
  * last block's tail; its own tail kept.  CELT's windows overlap by ov only:
  * the block's 2L-long inverse MDCT is zero outside its middle L + ov. */
 static float s_dct[OUTN];
-static void imdct_block(const float *x, int stride, int L, float *out)
+static void imdct_block(const float *x, int stride, int L, float *out, float *tail)
 {
     int ov = S.ov, i, a = L / 2 - ov / 2;        /* where the window rises, in the 2L */
     dct4(x, stride, s_dct, L);
     /* y[n], n in [0, 2L): with m = n + L/2, u[m] for m < L, -u[2L-1-m] up to 2L, -u[m-2L] after. */
 #define Y(n) ((n) + L / 2 < L ? s_dct[(n) + L / 2] : (n) + L / 2 < 2 * L ? -s_dct[2 * L - 1 - ((n) + L / 2)] : -s_dct[(n) + L / 2 - 2 * L])
-    for (i = 0; i < ov; i++) out[i] = S.tail[i] + S.window[i] * Y(a + i);
+    for (i = 0; i < ov; i++) out[i] = tail[i] + S.window[i] * Y(a + i);
     for (i = ov; i < L; i++) out[i] = Y(a + i);
-    for (i = 0; i < ov; i++) S.tail[i] = S.window[ov - 1 - i] * Y(a + L + i);
+    for (i = 0; i < ov; i++) tail[i] = S.window[ov - 1 - i] * Y(a + L + i);
 #undef Y
 }
 
@@ -1175,7 +1216,7 @@ static int celt_frame(const u8 *p, int len, int LM, int C, int end, s16 *out)
     Rd d;
     Alloc a;
     int M = 1 << LM, N = 120 << LM, total, tell, silence, pitch = 0, tapset = 0, transient = 0, intra, i, c;
-    int tf_res[NB], spread, dyn_logp = 6, trim, bits, ac_rsv, ac_on = 0;
+    int tf_res[NB], spread, dyn_logp = 6, trim, bits, ac_rsv, ac_on = 0, k;
     float pf_gain = 0;
     u8 masks[2 * NB];
     int Nout = S.half ? N / 2 : N;
@@ -1267,38 +1308,34 @@ static int celt_frame(const u8 *p, int len, int LM, int C, int end, s16 *out)
     if (ac_on) anti_collapse(s_X, masks, LM, C, N, end, a.pulses, S.seed);
     if (silence) for (i = 0; i < 2 * NB; i++) S.oldE[i] = -28.0f;
 
-    /* The spectrum, both channels added (halved), then into time. */
-    {
+    /* The spectrum, both channels added (halved), then into time; in
+     * stereo each side its own (a mono frame on both), with the pitch
+     * post-filter: last frame's settings faded into this one's. */
+    for (k = 0; k < (S.two ? 2 : 1); k++) {
         int top = S.half ? N / 2 : N, B = transient ? M : 1, L = transient ? 120 : N, b;
+        float *o = S.syn[k] + HIST;
+        int sh = S.half ? 60 : 120, Lout = S.half ? L / 2 : L;
         for (i = 0; i < top; i++) s_freq[i] = 0;
         if (!silence)
-            for (c = 0; c < C; c++)
+            for (c = 0; c < C; c++) {
+                if (S.two && C == 2 && c != k) continue;
                 for (i = 0; i < end; i++) {
                     int j, e = M * OPUS_EBANDS[i + 1];
                     float lg = S.oldE[c * NB + i] + OPUS_EMEANS[i] / 16.0f, g;
                     if (M * OPUS_EBANDS[i] >= top) break;
-                    g = fexp2(lg < 32.0f ? lg : 32.0f) * (C == 2 ? 0.5f : 1.0f);
+                    g = fexp2(lg < 32.0f ? lg : 32.0f) * (C == 2 && !S.two ? 0.5f : 1.0f);
                     for (j = M * OPUS_EBANDS[i]; j < e && j < top; j++) s_freq[j] += g * s_X[c * N + j];
                 }
-        {
-            float *o = S.syn + HIST;
-            int Lout = S.half ? L / 2 : L;
-            for (b = 0; b < B; b++) imdct_block(s_freq + b, B, Lout, o + b * Lout);
-        }
-    }
-
-    /* the post-filter: last frame's settings faded into this one's */
-    {
-        float *o = S.syn + HIST;
-        int sh = S.half ? 60 : 120;
+            }
+        for (b = 0; b < B; b++) imdct_block(s_freq + b, B, Lout, o + b * Lout, S.tail[k]);
         if (S.pf_t < 15) S.pf_t = 15;
         if (S.pf_t_old < 15) S.pf_t_old = 15;
         comb(o, S.pf_t_old, S.pf_t, sh, S.pf_g_old, S.pf_g, S.pf_set_old, S.pf_set);
         if (LM != 0) comb(o + sh, S.pf_t, pitch < 15 ? 15 : pitch, Nout - sh, S.pf_g, pf_gain, S.pf_set, tapset);
-        S.pf_t_old = S.pf_t; S.pf_g_old = S.pf_g; S.pf_set_old = S.pf_set;
-        S.pf_t = pitch; S.pf_g = pf_gain; S.pf_set = tapset;
-        if (LM != 0) { S.pf_t_old = S.pf_t; S.pf_g_old = S.pf_g; S.pf_set_old = S.pf_set; }
     }
+    S.pf_t_old = S.pf_t; S.pf_g_old = S.pf_g; S.pf_set_old = S.pf_set;
+    S.pf_t = pitch; S.pf_g = pf_gain; S.pf_set = tapset;
+    if (LM != 0) { S.pf_t_old = S.pf_t; S.pf_g_old = S.pf_g; S.pf_set_old = S.pf_set; }
 
     /* what the next frame remembers */
     if (C == 1) for (i = 0; i < NB; i++) S.oldE[NB + i] = S.oldE[i];
@@ -1309,24 +1346,26 @@ static int celt_frame(const u8 *p, int len, int LM, int C, int end, s16 *out)
         for (i = end; i < NB; i++) { S.oldE[c * NB + i] = 0; S.oldL[c * NB + i] = S.oldL2[c * NB + i] = -28.0f; }
     S.seed = d.rng;
 
-    /* de-emphasis, out, and the history moved on */
-    {
-        float *o = S.syn + HIST;
+    /* de-emphasis, out (in stereo every other sample, the left first),
+     * and the history moved on */
+    for (k = 0; k < (S.two ? 2 : 1); k++) {
+        float *o = S.syn[k] + HIST;
+        int step = S.two ? 2 : 1;
         for (i = 0; i < Nout; i++) {
             float x = o[i], v;
             if (S.half) {                        /* the 48 kHz filter, its odd input guessed between */
-                v = x + 0.85000610f * 0.5f * (x + S.de_x) + 0.72250999f * S.de_m;
-                S.de_x = x;
-            } else v = x + 0.85000610f * S.de_m;
-            S.de_m = v;
+                v = x + 0.85000610f * 0.5f * (x + S.de_x[k]) + 0.72250999f * S.de_m[k];
+                S.de_x[k] = x;
+            } else v = x + 0.85000610f * S.de_m[k];
+            S.de_m[k] = v;
             {
                 int s = dsp_round(v * AUDIO_HEADROOM);
-                out[i] = (s16)(s > 32767 ? 32767 : s < -32768 ? -32768 : s);
+                out[i * step + k] = (s16)(s > 32767 ? 32767 : s < -32768 ? -32768 : s);
             }
         }
-        for (i = 0; i < HIST; i++) S.syn[i] = S.syn[i + Nout];
+        for (i = 0; i < HIST; i++) S.syn[k][i] = S.syn[k][i + Nout];
     }
-    return Nout;
+    return S.two ? 2 * Nout : Nout;
 }
 
 /* ---- packets (RFC 6716 section 3) ------------------------------------------------------ */
@@ -1339,12 +1378,14 @@ static int frame_len(const u8 *p, int n, int *len)
     return 2;
 }
 
-/* A packet into out (room for 120 ms); how many samples, 0 if it cannot be
- * read.  SILK and hybrid frames come out silent. */
-int opus_packet(const u8 *p, int n, s16 *out)
+/* A packet into out (room for 120 ms, twice that with two: left and right
+ * by turns); how many samples, 0 if it cannot be read.  SILK and hybrid
+ * frames come out silent. */
+int opus_packet(const u8 *p, int n, s16 *out, int two)
 {
     int toc, cfg, code, count, sizes[48], i, at = 1, LM, C, bw, end, total = 0, fn;
     if (n < 1) return 0;
+    S.two = two;
     toc = p[0];
     cfg = toc >> 3;
     C = 1 + ((toc >> 2) & 1);
@@ -1396,7 +1437,7 @@ int opus_packet(const u8 *p, int n, s16 *out)
         int got;
         if (at + sizes[i] > n || sizes[i] < 0) return total;
         if (bw < 0 || sizes[i] <= 1) {           /* not CELT, or lost: silence */
-            int k, nn = S.half ? fn / 2 : fn;
+            int k, nn = (S.half ? fn / 2 : fn) * (two ? 2 : 1);
             for (k = 0; k < nn; k++) out[total + k] = 0;
             got = nn;
         } else got = celt_frame(p + at, sizes[i], LM, C, end, out + total);

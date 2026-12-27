@@ -45,6 +45,7 @@ static void fe_mul(Fe o, const Fe a, const Fe b)
 {
     s64 t[31];
     int i, j;
+    busy_breathe();                      /* the screen and network now and then */
 
     for (i = 0; i < 31; i++) t[i] = 0;
     for (i = 0; i < 16; i++)
@@ -137,6 +138,9 @@ void x25519(u8 out[32], const u8 scalar[32], const u8 point[32])
 
     for (i = 254; i >= 0; i--) {
         int bit = (k[i >> 3] >> (i & 7)) & 1;
+        /* Esc on the way (conn.c): given up, and what comes out is all
+         * zeros, which nobody takes for a secret. */
+        if (net_stop_asked()) { for (i = 0; i < 32; i++) out[i] = 0; return; }
         swap ^= bit;
         fe_cswap(x2, x3, swap);
         fe_cswap(z2, z3, swap);

@@ -1,5 +1,5 @@
 /* roomt.c -- an app that drives the script room, to see it work and see
- * its walls hold.  Never put on a floppy: run.py builds it and copies it
+ * its walls hold.  Never put on a floppy: roomtest.py builds it and copies it
  * onto a scratch image (with the real ROOM.BIN, or rogueroom.bin in its
  * place).
  *

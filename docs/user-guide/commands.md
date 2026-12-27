@@ -1,137 +1,234 @@
 # Commands
 
-Type a word at `here>` and press Enter; capitals don't matter. `help`
-lists the everyday words, and `help` after any word or program says a
-little about it: `ping help`, `browzer help`. A word FLOPOS doesn't know goes into the
-journal, and the wizard answers it with a line from his tiny language
-model: he knows no facts, only sentences to put your word into.
+Type a command at `here>` and press **Enter**. Capitals don't matter.
 
-FLOPOS also answers ordinary questions and pleasantries (*who are you*,
-*how are you*, *hello* / *hej*, *thanks* / *tack*, *what time is it* and
-more).
+## Contents
 
-## Being here
+| Section | Parts |
+|---|---|
+| [Controls](#controls) | [While typing a command](#while-typing-a-command) · [From anywhere](#from-anywhere) |
+| [Usage examples](#usage-examples) | [Get help](#get-help) · [Change the keyboard](#change-the-keyboard) · [Switch off or reboot](#switch-off-or-reboot) |
+| [All commands](#all-commands) | [Being here](#being-here) · [Light, sound and screen](#light-sound-and-screen) · [Remembering](#remembering) · [Programs](#programs)<br>[Network](#network) · [Time](#time) · [Stopping](#stopping) · [Behind the scenes](#behind-the-scenes) |
+| [Features](#features) | [Talking to FLOPOS](#talking-to-flopos) · [Keyboards](#keyboards) |
 
-- **`whoami`, `look`, `here`:** Who and where you are.
-- **`time`:** Time and date, uptime, the clock battery, and how far off the network found the clock.
-- **`sys`:** Processor, speed, memory, screen, panel.
-- **`version`:** Which FLOPOS this is.
+![help, whoami and time typed at here>, in the emulator](../images/commands.png)
 
-## Light, sound and screen
+## Controls
 
-- **`mood`:** The next colours for the background, or name one: STILL, WARM, DEEP, DUSK, VOID.
-- **`listen`:** The next rhythm: JUNGLE, BREAKS, DRIFT, ACID, TEMPLE, SPIRAL.
-- **`sound` / `quiet`:** Music on or off.
-- **`gibson on` / `gibson off`:** Every key sounds a thumpy pair of phone tones, like a film's mainframe. Needs the Sound Blaster; lasts until the machine is switched off.
-- **`whaaat`:** Try it. Again to come back.
-- **`quirks`:** Stops text misbehaving, or lets it again.
-- **`squint`:** Text size: easy (the default), large, close or fine.
-- **`keyboard`:** The layout: `keyboard de`. Alone, lists them.
-- **`screen big` / `screen small`:** 800×600 or 320×200.
-- **`wide`:** At 320×200 only: fill the panel.
-- **`goaway`:** Clear the screen.
+### While typing a command
 
-## Remembering
+| Key | What it does |
+|---|---|
+| Left / Right | Moves along the line. With Ctrl, a word at a time. |
+| Home / End, Ctrl-E | Goes to the start / end of the line. |
+| Shift with the arrows, Home or End | Picks text. Typing replaces what is picked. |
+| Ctrl-A | Picks the whole line. |
+| Ctrl-C / Ctrl-X / Ctrl-V | Copies, cuts, pastes. The shell, browzer and scribe share one clipboard. |
+| Backspace / Delete | Removes a character, or what is picked. |
+| Ctrl-U / Ctrl-K | Removes the whole line / what is after the cursor. |
+| Up / Down | Brings back earlier lines. |
+| Tab | Autocompletion, as far as it goes. |
+| PgUp / PgDn | Scrolls back. |
+| Esc | Drops the line. |
+| Ctrl-C, nothing picked | Interrupts. |
 
-- **`journal`:** What FLOPOS wrote down, including every word it didn't know.
-- **`remember`:** Write everything to the floppy now.
+### From anywhere
 
-`JOURNAL.TXT` is plain text any computer can read.
+| Key | What it does |
+|---|---|
+| Ctrl-Alt-Delete | Restarts FLOPOS, from the crash screen too. |
+| Ctrl-Shift-F2 | Opens a list of every keyboard, with flags. Arrows pick, Enter chooses, Esc leaves.<br>![The keyboard list, Swedish picked](../images/commands-keyboards.png) |
+| Ctrl-Shift-F5 | Snap back to reality. Tell FLOPOS to wake up the monitor in case it doesn't come on automatically. |
+| Ctrl-Shift-F10 | See The HUD[^8]. |
 
-## Programs
+## Usage examples
 
-- **`inventory`:** Your files and folders. See The inventory[^1].
-- **`scribe`:** The word processor; `scribe letter` opens `LETTER.MD`. See scribe[^2].
-- **`maelcum`:** Backup to cassette. See maelcum[^3].
-- **`browzer`:** The web browser. See browzer[^4].
-- **`apps`:** The programs on the floppy. A program's name runs it.
+### Get help
 
-## The network
+1. Type `help` and press **Enter**. It lists the everyday commands.
+2. Type `help` after any command or program to hear about it: `ping help`, `browzer help`.
 
-- **`network`:** The connection menu.
-- **`clock`:** Where the time comes from, and how far to trust the network for it.
-- **`ping place`:** `ping example.com`.
-- **`browzer fetch address`:** A page as text in the terminal.
+### Change the keyboard
+
+1. Type `keyboard` to list the layouts.
+2. Type `keyboard` and a code, such as `keyboard de`. The choice is kept on the floppy.
+3. Lost on a strange layout? Press **Ctrl-Shift-F2** and pick yours from the list.
+
+### Switch off or reboot
+
+1. Type `bye` to switch off, or `reboot` to start again. Either way, FLOPOS first writes
+   everything to the floppy.
+2. If you swapped floppies of FLOPOS mid-session, it asks for the one it started from. Put it back and press
+   **Enter**, or press **Esc** to leave without saving.
+
+## All commands
+
+### Being here
+
+| Command | What it does |
+|---|---|
+| `whoami`, `look`, `here` | Says who and where you are. |
+| `sys` | Shows the processor, speed, memory, screen, panel and sound.<br>Also what FLOPOS started from. |
+| `version` | Shows which FLOPOS this is. |
+
+### Light, sound and screen
+
+`mood`, `listen`, `sound`, `quiet`, `gibson`, `quirks` and `keyboard` are kept for the next start.
+
+| Command | What it does |
+|---|---|
+| `mood` | Shows the next background colours, or the one you name:<br>STILL, WARM, DEEP, DUSK, VOID, FIBONACCI, TUNNEL, FRACTAL, ACTIVEMATRIXMAN.<br>Example: `mood dusk` |
+| `listen` | Plays the next rhythm, or the one you name:<br>JUNGLE, BREAKS, DRIFT, ACID, TEMPLE, SPIRAL.<br>Example: `listen acid` |
+| `sound` / `quiet` | `sound` turns on the background rhythm that `listen` picks.<br>`quiet`, or `shutup`, turns it off. Songs, radio and CDs play on. |
+| `gibson on` / `gibson off` | Makes every key sound a thumpy pair of phone tones, like a film's mainframe.<br>Needs the Sound Blaster. |
+| `whaaat` | Try it. Again to come back. |
+| `quirks` | Stops text misbehaving, or lets it again. |
+| `squint` | Changes the text size: easy (the default), roomy, close or fine. |
+| `keyboard` | Changes the layout: `keyboard de`. Alone, it lists them. |
+| `screen big` / `screen small` | Switches to 800×600 / 320×200. `screen` alone switches to the other. |
+| `wide` | Fills the panel, at 320×200 only. |
+| `clear` | Clears the screen. |
+
+### Remembering
+
+| Command | What it does |
+|---|---|
+| `journal` | Shows what FLOPOS wrote down, including every word it didn't know. |
+| `remember` | Writes everything to the floppy now. |
+
+The journal is `JOURNAL.TXT`, plain text any computer can read. FLOPOS saves the
+journal and settings only to the floppy it started from, never to another one.
+
+### Programs
+
+| Command | What it does |
+|---|---|
+| `inventory` | Opens your files and folders. See The inventory[^1]. |
+| `scribe` | Opens the word processor. `scribe letter` opens `LETTER.MD`. See scribe[^2]. |
+| `maelcum` | Backs up to cassette. See maelcum[^3]. |
+| `owl` | Opens the book reader, for EPUB, PDF and text files. See owl[^6]. |
+| `browzer` | Opens the web browser. See browzer[^4]. |
+| `decreasemehere` | Puts FLOPOS on a hard disk. See decreasemehere[^7]. |
+| `stereo` | Plays a tone in the left ear, then the right, three times. **Esc** or **Ctrl-C** stops it. |
+| `apps` | Lists the programs on the floppy. A program's name runs it. |
+
+### Network
+
+| Command | What it does |
+|---|---|
+| `network` | Opens the connection menu. |
+| `ping example.com` | Checks that a place answers. |
+| `browzer fetch example.com` | Shows a page as text in the terminal. |
 
 More in The network[^5].
 
-## Stopping
+### Time
 
-- **`wizard`:** Locks the screen until his riddle is answered.
-- **`bye`:** Writes everything down and switches off.
-- **`reboot`:** Starts again.
-- **Ctrl-Alt-Delete:** Restarts from anywhere, the crash screen included.
-- **Ctrl-Shift-F5:** Switches the screen again, from anywhere. For a black screen at the start.
+| Command | What it does |
+|---|---|
+| `time` | Shows the time and date, uptime and the clock battery.<br>Also how far off the network found the clock. |
+| `clock` | Sets the time zone and where the time comes from.<br>Also how far to trust the network for it. |
 
-## The HUD
+More in The time[^9].
 
-**Ctrl-Shift-F10** opens a small window in the top right, over anything:
-sound bars, the battery, **'Thunking** (how busy the processor is),
-**'Membering** (memory claimed), a brain coloured blue to red by the two,
-and a command line that takes the same words as `here>`. Esc hands the
-keys back and leaves it showing; Ctrl-Shift-F10 again closes it. Long
-answers make it grow; PgUp, PgDn and the arrows scroll.
+### Stopping
 
-## Keys at the prompt
+| Command | What it does |
+|---|---|
+| `wizard` | Locks the screen until his riddle is answered. |
+| `bye` | Writes everything down and switches off. |
+| `reboot` | Starts again. |
 
-- **Left / Right:** Move along the line.
-- **Home / End, Ctrl-A / Ctrl-E:** Start or end.
-- **Backspace / Delete:** Remove a character.
-- **Ctrl-U / Ctrl-K:** Remove before / after the cursor.
-- **Up / Down:** Earlier lines.
-- **PgUp / PgDn:** Scroll back.
-- **Esc:** Drop the line.
-- **Ctrl-C:** Drop the line, leaving it on screen marked `^C`.
+### Behind the scenes
 
-## Keyboards
+These are for finding faults. `help` leaves them out, all but `report`.
 
-FLOPOS starts on **Swedish**. `keyboard` and a code changes it, and the
-choice is kept on the floppy (a new release starts on Swedish again):
+| Command | What it does |
+|---|---|
+| `report` | Sends everything below but `dump` down the serial line. Needs `wire on`. |
+| `vesa` | Shows the video card's memory and modes. |
+| `card` | Shows the PC Card slots. `card raw` shows the bytes. |
+| `net` | Switches the network card on and says what it found. |
+| `dsp` | Plays a chime through the Sound Blaster and measures its rate. |
+| `ip` | Shows the address, mask, gateway and name server.<br>`ip ADDR MASK GATEWAY` sets them by hand. `ip dhcp` asks the network again.<br>`ip names ADDR [PORT]` picks another name server.<br>`ip drop N` loses every Nth frame for testing. `ip drop 0` stops it. |
+| `crypto` | Checks the encryption against known answers and times it. |
+| `wire` | Shows the serial line: on or off, the settings the other end needs, and its traffic.<br>The other end needs COM1, 115200 8N1, no flow control and a null-modem cable.<br>`wire on` sends the session down it and lets the other end type. `wire off` sends nothing.<br>A new floppy starts with it off, and the choice is kept. |
+| `speed` | Shows where each frame's time goes. |
+| `disk` | Reads the first sector back. |
+| `pull` | Takes a new build over the serial wire onto the start floppy, then reboots.<br>On the dev PC, `tools/laptop/push.py` sends only what changed.<br>Type `wire on` first.<br>Refused when FLOPOS started from a hard disk, as there is no start floppy to write. |
+| `frames` | Draws the frame pieces. |
+| `dump address [length]` | Shows the bytes at a place in memory, in hex: 256, or the length given, 4,096 at most. |
 
-`se` Swedish, `fi` Finnish, `no` Norwegian, `dk` Danish, `us` American,
-`uk` British (or `gb`), `de` German, `fr` French, `be` Belgian, `es`
-Spanish, `it` Italian, `nl` Dutch (the American keys), `ro` Romanian,
-`bg` Bulgarian (BDS), `ua` Ukrainian, `il` Hebrew (or `he`), `yi`
-Yiddish.
+## Features
 
-- **Lost?** Ctrl-Shift-F1 opens a list of every keyboard, from anywhere. Arrows pick, Enter chooses, Esc leaves.
-- **Two alphabets:** On Bulgarian, Ukrainian, Hebrew and Yiddish, Alt+Shift switches to the American keys and back. Ctrl shortcuts go by the Latin letter on the key.
-- **Right to left:** Hebrew and Yiddish are drawn right to left, numbers and brackets the right way; text is saved in typed order, as ordinary Unicode.
-- **Accent keys** wait for the next letter: ´ then e is é. Accent then space types the accent alone.
-- **AltGr** is the right Alt: on Swedish, `@` is AltGr-2, `\` AltGr-plus, `€` AltGr-E.
+### Talking to FLOPOS
 
-**Yiddish** is the Hebrew keyboard with its own letters on AltGr (keys
-named by their Latin letter):
+FLOPOS answers ordinary questions and pleasantries: *who are you*, *how are you*,
+*hello* / *hej*, *thanks* / *tack*, *what time is it* and more. A word it doesn't know goes into the journal. The wizard will still answer it with his very finite knowledge.
 
-- **AltGr:** T אַ, Y װ, G ױ, H ײ, J יִ, U וּ, P פּ, F כּ, A שׂ, C בֿ, comma תּ.
-- **AltGr-Shift:** T אָ, H ײַ, P פֿ.
+### Keyboards
 
-Signs the font lacks (² º ª ¬ ½ ¤ № ₪) type nothing. Inventory names stay
-plain Latin letters and digits, as FAT12 expects.
+FLOPOS starts on Swedish, and so does every new release.
 
-## Behind the scenes
+| Region | Codes |
+|---|---|
+| Nordic | `se` Swedish, `fi` Finnish, `no` Norwegian, `dk` Danish |
+| English | `us` American, `uk` or `gb` British |
+| Western Europe | `de` German, `fr` French, `be` Belgian, `es` Spanish, `it` Italian<br>`nl` Dutch (the American keys) |
+| Eastern Europe | `ro` Romanian, `bg` Bulgarian (BDS), `ua` Ukrainian |
+| Hebrew letters | `il` or `he` Hebrew, `yi` Yiddish |
+| East Asia | `jp` Japanese, `kr` Korean |
 
-Left out of `help`; for finding faults. `report` runs them all and sends
-the results down the serial line.
+#### Typing tips
 
-- **`report`:** Everything below, down the serial line.
-- **`vesa`:** The video card's memory and modes.
-- **`card`:** The PC Card slots; `card raw` shows the bytes.
-- **`net`:** Switches the network card on and says what it found.
-- **`dsp`:** Plays a chime through the Sound Blaster and measures its rate.
-- **`ip`:** Address, mask, gateway, name server.
-- **`crypto`:** Checks the encryption against known answers and times it.
-- **`wire`:** The serial line's settings and traffic.
-- **`speed`:** Where each frame's time goes.
-- **`disk`:** Reads the first sector back.
-- **`frames`:** Draws the frame pieces.
-- **`dump address`:** Bytes at a place in memory.
+| Topic | What to know |
+|---|---|
+| Latin letters | On the Bulgarian, Ukrainian, Hebrew and Yiddish keyboards, Alt+Shift switches to Latin letters and back.<br>Ctrl shortcuts always use the Latin letter. |
+| Right to left | Hebrew and Yiddish are drawn right to left, with numbers and brackets the right way.<br>Text is saved in typed order, as ordinary Unicode. |
+| Accent keys | They wait for the next letter: ´ then e is é.<br>Accent then space types the accent alone. |
+| AltGr | The right Alt. On Swedish, AltGr-2 is `@`, AltGr-plus `\`, AltGr-E `€`. |
+| Missing signs | Signs the font lacks (² º ª ¬ ½ ¤ № ₪) type nothing. |
+| File names | Inventory names stay plain Latin letters and digits, as FAT12 expects. |
 
-Test builds (`make EXTRA_CFLAGS=-DFLOPOS_TEST`) add `stall` and a pretend
-tape.
+#### Yiddish
+
+Di dozike klaviatur-oysleyg vet zikh bald farbaytn oyf epes veyniker meshuge.
+
+The Hebrew keyboard, plus Yiddish's own letters on AltGr:
+
+| Key | T | H | P | Y | G | J | U | F | A | C | Comma |
+|---|---|---|---|---|---|---|---|---|---|---|---|
+| AltGr | אַ | ײ | פּ | װ | ױ | יִ | וּ | כּ | שׂ | בֿ | תּ |
+| AltGr-Shift | אָ | ײַ | פֿ | | | | | | | | |
+
+#### Japanese
+
+Type romaji on the American keys, and it becomes katakana as you go.
+
+| Type | Gives |
+|---|---|
+| `ka` | カ |
+| `kya` | キャ |
+| `kk` | ッ |
+| `n` before a consonant, or `n'` | ン |
+| `-` | ー |
+| `xa` or `la` | the small ァ |
+
+Alt+Shift switches to Latin and back.
+
+#### Korean
+
+- The 2-set layout on the American keys: `r` is ㄱ, `k` is ㅏ, Shift gives ㄲ ㄸ ㅃ ㅆ ㅉ ㅒ ㅖ.
+- Letters join into syllables as you type, and Backspace takes back one letter.
+- Needs the big screen, else it shows as `?`.
+- Alt+Shift switches to Latin and back.
 
 [^1]: [The inventory](inventory.md)
 [^2]: [scribe](scribe.md)
 [^3]: [maelcum](maelcum.md)
 [^4]: [browzer](browzer.md)
 [^5]: [The network](network.md)
+[^6]: [owl](owl.md)
+[^7]: [decreasemehere](decreasemehere.md)
+[^8]: [The HUD](hud.md)
+[^9]: [The time](time.md)

@@ -241,6 +241,7 @@ void  gc_collect(Vm *vm);
 u32   gc_used(void);
 void  gc_free(void *block);            /* a block nothing points at, back now */
 u32   gc_total(void);
+extern u32 g_gc_every;
 #define TEMP(vm, v) ((vm)->temps[(vm)->ntemps++] = (v))
 #define UNTEMP(vm, n) ((vm)->ntemps -= (n))
 

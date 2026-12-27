@@ -143,7 +143,7 @@ static void got_byte(TapeRx *r, TapeEar *e, u8 b)
     e->buf[e->n++] = b;
     if (e->n == 5) {
         int len = e->buf[3] | (e->buf[4] << 8);
-        if (len > TAPE_PIECE || e->buf[0] < TAPE_HEAD || e->buf[0] > TAPE_END) { failed(r); e->sync = 0; return; }
+        if (len > TAPE_PIECE || e->buf[0] < TAPE_HEAD || (e->buf[0] > TAPE_END && (e->buf[0] & 15) != TAPE_DATA)) { failed(r); e->sync = 0; return; }
         e->want = 5 + len + 2;
     }
     if (e->want && e->n == e->want) {

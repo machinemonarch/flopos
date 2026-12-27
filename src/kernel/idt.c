@@ -197,7 +197,7 @@ static void panic(Regs *r)
     pal[3 * 15 + 0] = 63; pal[3 * 15 + 1] = 63; pal[3 * 15 + 2] = 63;
     pal[3 * 14 + 0] = 63; pal[3 * 14 + 1] = 48; pal[3 * 14 + 2] = 0;
     pal[3 * 12 + 0] = 63; pal[3 * 12 + 1] = 12; pal[3 * 12 + 2] = 32;
-    pal[3 * PAL_KEY + 0] = 63; pal[3 * PAL_KEY + 1] = 26; pal[3 * PAL_KEY + 2] = 46;   /* keys: pink */
+    pal[3 * PAL_KEY + 0] = 14; pal[3 * PAL_KEY + 1] = 63; pal[3 * PAL_KEY + 2] = 22;   /* keys: terminal green */
     vga_set_palette(pal);
 
     memset8(g_back, 0, SCR_PIX);
@@ -224,7 +224,7 @@ static void panic(Regs *r)
 
     draw_text(g_back, 20, 104, g_panic_note ? g_panic_note : "The trip ended early. Sorry about that.", 14);
     draw_text(g_back, 20, 120, "Press", 15);
-    draw_text(g_back, 20 + 6 * 6, 120, "CTRL+ALT+DEL", PAL_KEY);      /* keys are pink everywhere */
+    draw_text(g_back, 20 + 6 * 6, 120, "CTRL+ALT+DEL", PAL_KEY);      /* keys are green everywhere */
     draw_text(g_back, 20 + 6 * 19, 120, "to reboot, or power", 15);
     draw_text(g_back, 20, 130, "cycle the machine.", 15);
     draw_text(g_back, 20, 160, "Please note the numbers above if you", 1 + 7);
@@ -262,9 +262,10 @@ void isr_dispatch(Regs *r)
     g_irq_depth++;
 
     switch (v) {
-    case 32: timer_irq(); break;
+    case 32: hud_sample(r); timer_irq(); break;
     case 33: kbd_irq();   break;
     case 36: serial_irq(); break;        /* COM1                          */
+    case 38: fdc_irq(); break;           /* the floppy (fdc.c)            */
     default: break;
     }
 
@@ -275,6 +276,11 @@ void isr_dispatch(Regs *r)
      * done: the sound queue refilled, if an app has asked for that. */
     if (v == 32) audio_deferred();
     if (v == 32) room_tick(r);           /* a script room past its time is stopped */
+    if (v == 32) player_tick(r);         /* so is the music player */
+    if (v == 32) player_deferred();      /* the disc's next piece; the player's turn */
+#ifdef FLOPOS_TEST
+    if (v == 32) slow_tick();            /* `slowframes`: a turn as long as the player's */
+#endif
     cli();                                /* the sound's work may have let others in */
     if (--g_irq_depth == 0 && g_cpu_mhz) g_irq_cycles += tsc32() - c0;
 }

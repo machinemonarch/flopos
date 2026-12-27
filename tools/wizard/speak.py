@@ -1,5 +1,6 @@
 #!/usr/bin/env python3
-"""speak.py MODEL [N] [SEED] -- the wizard says N lines.
+"""speak.py MODEL [N] [SEED] [--riddle] -- the wizard says N lines (riddles:
+started on the lone "?" piece, as the lock screen does).
 
 The same sums FLOPOS will do, written plainly so the engine there can be
 checked against it: weights are bytes with one scale a row, everything else
@@ -67,8 +68,8 @@ class Wizard:
             x = x + np.maximum(h @ k["w1"].T + k["c1"], 0) @ k["w2"].T + k["c2"]
         return s.norm(x[-1], s.g, s.bb) @ s.tok.T
 
-    def say(s, rng):
-        ids = [0]
+    def say(s, rng, riddle=False):
+        ids = [0] + ([s.vocab.index("?")] if riddle else [])
         while len(ids) < s.ctx:
             z = s.logits(ids) / TEMP
             top = np.argsort(z)[-TOPK:]
@@ -77,12 +78,14 @@ class Wizard:
             if t == 0:
                 break
             ids.append(t)
-        return "".join(s.vocab[i] for i in ids[1:]), len(ids) < s.ctx
+        return "".join(s.vocab[i] for i in ids[1 + riddle:]).strip(), len(ids) < s.ctx
 
 
 if __name__ == "__main__":
-    w = Wizard(sys.argv[1])
-    n = int(sys.argv[2]) if len(sys.argv) > 2 else 10
-    rng = np.random.default_rng(int(sys.argv[3]) if len(sys.argv) > 3 else 1)
+    riddle = "--riddle" in sys.argv
+    args = [a for a in sys.argv if a != "--riddle"]
+    w = Wizard(args[1])
+    n = int(args[2]) if len(args) > 2 else 10
+    rng = np.random.default_rng(int(args[3]) if len(args) > 3 else 1)
     for _ in range(n):
-        print(w.say(rng)[0])
+        print(w.say(rng, riddle)[0])

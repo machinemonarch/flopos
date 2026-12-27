@@ -8,8 +8,10 @@
  * every signature as good (so the cookies sealed inside an answer are
  * read as well -- a real one could not be forged), bit 1 hands the
  * question's timestamp and identifier back as a real server would, so
- * the answer gets past those checks to the rest, and bit 2 has the
- * network name a plain time server, so the unsigned fallback is read too. */
+ * the answer gets past those checks to the rest, bit 2 has the network
+ * name a plain time server, so the unsigned fallback is read too, and
+ * bit 3 has the time held against the dates of what was said about the
+ * server's certificate (revoke.c), which then agree half the time. */
 #include "flopos.h"
 #include <string.h>
 
@@ -45,6 +47,9 @@ int  tls_export(const char *label, const u8 *ctx, int clen, u8 *out, int olen)
 { (void)label; (void)ctx; (void)clen; memset(out, 7, (size_t)olen); return 1; }
 u32  ip_lookup(const char *name) { (void)name; return 0x0A000202u; }
 u32  ip_ntp_server(void) { return (s_mode & 4) ? 0x0A000203u : 0; }   /* bit 2: the network names one */
+int  serial_esc(void) { return 0; }          /* nobody at the wire to press Esc */
+void revoke_clock(int on) { (void)on; }      /* revoke.c: its own target */
+int  revoke_clock_ok(u32 secs) { return !(s_mode & 8) || (secs & 1); }   /* bit 3: the time is held against a certificate's answers */
 int  store_clockset_get(u32 *trust, char server[3][64]) { (void)trust; (void)server; return 0; }
 int  store_clockset_set(u32 trust, const char server[3][64]) { (void)trust; (void)server; return 1; }
 

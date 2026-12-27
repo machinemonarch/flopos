@@ -1,7 +1,7 @@
 /* ===========================================================================
  * host.c -- the script engine (src/room/) run on the PC that builds FLOPOS.
  *
- *     test/jstest/run.sh              every test in test/jstest/tests
+ *     test/jstest/jstest.sh              every test in test/jstest/tests
  *     build/jstest/jstest FILE.js ...          one or more, showing what they print
  *
  * A test prints what it checks with check(got, want, what); it passes if

@@ -259,6 +259,7 @@ int ecdsa_verify(int curve, const u8 *pub, int publen,
     top = bn_bits(u1, s_w) > bn_bits(u2, s_w) ? bn_bits(u1, s_w) : bn_bits(u2, s_w);
     for (i = top - 1; i >= 0; i--) {
         int a = bit(u1, i), c = bit(u2, i);
+        if (net_stop_asked()) return 0;         /* Esc on the way (conn.c): not checked, so no */
         pt_double(&R, &R);
         if (a && c) pt_add(&R, &R, &GQ);
         else if (a) pt_add(&R, &R, &G);
@@ -280,7 +281,7 @@ int ecdsa_verify(int curve, const u8 *pub, int publen,
     fmul(t, R.x, t);
     mont_from(&s_fp, e, t);                     /* x, ordinary form           */
     if (bn_cmp(e, s_fn.m, s_w) >= 0) bn_sub(e, e, s_fn.m, s_w);
-    return bn_cmp(e, r, s_w) == 0;
+    return bn_cmp(e, r, s_w) == 0 && !net_stop_asked();
 }
 
 /* ---- ECDH on P-256 and P-384 -----------------------------------------------
@@ -315,7 +316,7 @@ static void pt_mul(Pt *r, const Pt *p, const u32 *k)
 
     r0 = *p;
     pt_double(&r1, p);
-    for (i = nbits - 1; i >= 0; i--) {
+    for (i = nbits - 1; i >= 0 && !net_stop_asked(); i--) {   /* Esc (conn.c): ecdh says no */
         u32 b = (u32)bit(k2, i);
         pt_swap(&r0, &r1, b);
         pt_add(&r1, &r0, &r1);
@@ -383,7 +384,7 @@ int ecdh(int curve, const u8 *secret, const u8 *peer, u8 *shared, u8 *pub)
         affine(&R, C, xy);
         for (i = 0; i < bytes; i++) shared[i] = xy[i];
     }
-    return 1;
+    return !net_stop_asked();
 }
 
 int ecdh_p256(const u8 secret[32], const u8 *peer, u8 shared[32], u8 pub[65])

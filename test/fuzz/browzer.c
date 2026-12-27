@@ -15,7 +15,8 @@
  * with requests made from the input -- the door must survive anything
  * the real room could send.  An input may hold several answers, split by
  * NEXT (below): each connection then gets the next one, round again, so
- * a playlist can be followed by its key, its MP4 header and its pieces. */
+ * a playlist can be followed by its key, its MP4 header and its pieces,
+ * and a page by its pictures. */
 #include "app.h"
 #include "../../src/room/room.h"
 #include "../../src/room/door.h"
@@ -195,6 +196,36 @@ static int room_task(const u8 *task, u32 len, u8 *answer, u32 cap, u32 ms_, int 
 }
 
 
+/* Calls added to the table since this harness was written: nothing there. */
+static int  no_clip_put(const char *t, int n) { (void)t; (void)n; return 0; }
+static int  no_clip_get(char *out, int cap) { if (cap > 0) out[0] = 0; return 0; }
+static void no_keys_text(int on) { (void)on; }
+static int  no_tabs_write(int id, u32 at, const u8 *p, u32 n) { (void)id; (void)at; (void)p; (void)n; return 0; }
+static u32  no_tabs_read(int id, u32 at, u8 *out, u32 n) { (void)id; (void)at; (void)out; (void)n; return 0; }
+static int  no_audio_stereo(int on) { (void)on; return 0; }
+static void no_player_key(int what, int arg) { (void)what; (void)arg; }
+static void no_player_now(PlayerNow *out) { memset(out, 0, sizeof *out); }
+static int  no_player_bytes(const u8 *p, u32 n, const char *name) { (void)p; (void)n; (void)name; return 0; }
+static int  no_conn_standing(char *out, int cap) { if (cap > 0) out[0] = 0; return 0; }
+
+/* Pictures (pic.c): the window is 800 x 600, the picture laid over it must
+ * lie inside and be there to its last pixel, the colours the app's own;
+ * deflate is the kernel's (src/kernel/inflate.c). */
+int inflate_raw(const u8 *in, u32 n, u8 *out, u32 cap);
+static int  win_picture(int x, int y, int w, int h, const u8 *pix)
+{
+    u32 i, n;
+    if (h < 0) h = -h;
+    if (x < 0 || y < 0 || w < 0 || x + w > 800 || y + h > 600) abort();
+    for (i = 0, n = pix ? (u32)w * (u32)h : 0; i < n; i++) (void)*(volatile const u8 *)(pix + i);
+    return 800 << 16 | 600;
+}
+static void palette(int first, int n, const u8 *rgb)
+{
+    if (first < A_PAL_APP || n < 0 || first + n > A_PAL_APP + A_PAL_APP_N) abort();
+    while (n-- > 0) if (rgb[n * 3] > 63 || rgb[n * 3 + 1] > 63 || rgb[n * 3 + 2] > 63) abort();
+}
+
 static const Api s_api = {
     APP_API_VERSION,
     win_open, win_close, win_width, win_height, win_put, win_text, win_band, win_frame, screen_cols, screen_rows,
@@ -206,6 +237,11 @@ static const Api s_api = {
     inv_list, inv_stat, inv_read, inv_write, inv_mkdir, inv_remove, inv_move, inv_room, inv_why, then,
     win_ember, crypt_key, crypt_seal, crypt_open, rnd, clock6, glyph,
     room_open, room_task, room_why, 0, crypt_cbc, inv_room,
+    .clip_put = no_clip_put, .clip_get = no_clip_get, .keys_text = no_keys_text,
+    .tabs_write = no_tabs_write, .tabs_read = no_tabs_read, .audio_stereo = no_audio_stereo,
+    .player_key = no_player_key, .player_now = no_player_now, .player_bytes = no_player_bytes,
+    .inflate = inflate_raw, .win_picture = win_picture, .palette = palette,
+    .conn_standing = no_conn_standing,
 };
 
 void fuzz_one(const u8 *data, u32 len, u32 mode)

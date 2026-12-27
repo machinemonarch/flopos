@@ -1,7 +1,7 @@
 /* keytest.c -- the keyboard layouts (src/kernel/keymap.c and the tables
  * tools/build/mkkeymap.py makes), built for this PC and fed scancodes as the
  * laptop's keyboard would send them.  Prints ok, or FAILED and what came
- * out wrong.  Run by test/keytest/run.sh.
+ * out wrong.  Run by test/keytest/keytest.sh.
  */
 #include <stdio.h>
 #include "../../src/kernel/flopos.h"

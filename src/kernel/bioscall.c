@@ -43,6 +43,8 @@ extern u16 blk_bx, blk_cx, blk_dx;
 
 void bios_regs(u16 *bx, u16 *cx, u16 *dx) { *bx = blk_bx; *cx = blk_cx; *dx = blk_dx; }
 
+u32 g_bios_long_ms, g_bios_long_int;
+
 u32 bios_int(u16 which, u16 ax, u16 bx, u16 cx, u16 dx, u16 es, u16 di)
 {
     u32 flags, r, t0 = 0;
@@ -60,7 +62,11 @@ u32 bios_int(u16 which, u16 ax, u16 bx, u16 cx, u16 dx, u16 es, u16 di)
     wall_paging(1);
 
     time_init();
-    if (g_cpu_mhz) clock_credit_cycles(tsc32() - t0);
+    if (g_cpu_mhz) {
+        u32 c = tsc32() - t0, ms = c / (g_cpu_mhz * 1000u);
+        clock_credit_cycles(c);
+        if (ms > g_bios_long_ms) { g_bios_long_ms = ms; g_bios_long_int = which; }
+    }
     clock_rebase();
 
     kbd_drain();

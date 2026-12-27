@@ -124,9 +124,9 @@ static int wav(const char *path)
     if (!f) return 1;
     fseek(f, 44, SEEK_SET);
     memset(s_have, 0, sizeof s_have);
-    tape_rx_begin(&r, 0, 0);
+    tape_rx_begin(&r, block, 0);
     while ((n = (int)fread(buf, 1, sizeof buf, f)) > 0) tape_rx_samples(&r, buf, n);
-    printf("%u blocks read, %u failed\n", r.good, r.bad);
+    printf("%u blocks read, %u failed, %d heads, %d ends\n", r.good, r.bad, s_heads, s_ends);
     return r.good ? 0 : 1;
 }
 

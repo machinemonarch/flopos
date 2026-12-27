@@ -29,6 +29,8 @@ void *memmove(void *d, const void *s, u32 n);
 #define C_ACCENT   A_ACCENT
 #define C_KEY      A_BANANA           /* keys are yellow in browzer (Max, 2026-11-16) */
 #define C_GREY     A_GREY
+#define C_BUSY     A_CYAN             /* the status line while something is going on: meant to be seen, and no
+                                       * mood's colour for errors nor the keys' yellow */
 #define WIN_PAPER  A_PAPER
 #define WIN_HILITE A_HILITE
 #define PAL_BANANA (A_BANANA - 6)
@@ -86,14 +88,35 @@ void *memmove(void *d, const void *s, u32 n);
 
 /* A key, with anything held with Ctrl or Alt let go of, as menus want. */
 int ui_key(void);
+extern int (*web_meanwhile)(void);
 
 /* ---- addresses (url.c) ---------------------------------------------------- */
 /* Long enough for the signed addresses big stations hand out (a policy
  * and a signature in the query make them a thousand characters and more). */
 #define URL_PATH_MAX 2048
 #define URL_MAX      (URL_PATH_MAX + 80) /* a whole address: scheme, host, port, path */
+/* Tabs: while web_raw_id is 0 or more, a page's bytes as they come go to
+ * the tab store (A->tabs_write) under that number; web_raw_len counts
+ * them, web_raw_ok stays 1 if all of them went, web_raw_html says how to
+ * read them.  web_replay draws a page again from them. */
+extern int web_raw_id, web_raw_ok, web_raw_html;
+extern u32 web_raw_len;              /* another connection is opening: the kept one is gone */
+extern int web_live;                     /* a page is coming over a connection: */
+extern ConnInfo web_live_conn;           /* which one, for c */
+const char *web_stand(const ConnInfo *c);   /* how that certificate was found to still stand, as words; "" not known */
 extern int web_quiet;                    /* set: fetches leave the status line alone (HLS pieces) */
 typedef struct { char host[64]; char path[URL_PATH_MAX]; u16 port; int secure; } Url;
+/* One connection kept (web.c): the connection for a request to u -- 2 the
+ * kept one, 1 a new one, 0 none (A->conn_why says why).  bare: the request
+ * carries no cookies; fresh: never the kept one.  When the answer is in,
+ * web_conn_done keeps the connection for the next request (keep: it ended
+ * exactly, and the server leaves it open) or hangs up.  web_forget_kept:
+ * something else is about to open a connection, or has closed this one. */
+int    web_conn(const Url *u, int bare, int fresh, void (*say)(const char *t));
+void   web_conn_done(int keep);
+void   web_forget_kept(void);
+void   web_rest(void);                   /* nothing left to fetch: the count down the wire, an idle connection hung up */
+void   web_hang_up(void);                /* leaving: the kept connection closed */
 int    url_parse(const char *u, Url *out);
 int    web_show_text(char *dst, int cap, const char *src);   /* a station's UTF-8 or Latin-1, for the screen */
 void   url_text(const Url *u, char *out, int max);
@@ -106,7 +129,8 @@ int    url_resolve(const char *base, const char *href, char *out, int max);
 #define PAGE_HREF_POOL (512u * 1024)     /* the links' addresses, each as long as it is */
 #define PAGE_FORMS    24
 #define PAGE_FIELDS   64
-#define PAGE_POOL     65536              /* field names and values          */
+#define PAGE_POOL     (640u * 1024)      /* field names and values          */
+#define FIELD_MAX     (512u * 1024)      /* one box's text, at most         */
 #define PAGE_OPTIONS  512                /* the choices in drop-down lists  */
 
 /* One character of the page: what it is, its colour, and which link or
@@ -116,7 +140,7 @@ int    url_resolve(const char *base, const char *href, char *out, int max);
 typedef struct __attribute__((packed)) { u16 ch; u8 col; u16 link; u8 at; } PageCell;   /* at: AT_BOLD... */
 
 /* A <form>: where it is sent, and how. */
-typedef struct { char action[PAGE_HREF_MAX]; u8 post; u16 node; } PageForm;   /* node: in the tree (dom.c) */
+typedef struct { char action[PAGE_HREF_MAX]; u8 post; u16 node; } PageForm;   /* post: 1, 2 multipart; node: in the tree (dom.c) */
 
 /* The kinds of field browzer understands. */
 enum { FK_TEXT = 1, FK_HIDDEN, FK_SUBMIT, FK_AREA, FK_PASSWORD, FK_CHECK, FK_RADIO, FK_SELECT };
@@ -126,7 +150,7 @@ typedef struct { u32 val, vlen, lab, llen; } PageOption;
 
 /* A field of a form.  Its name and value are bytes in the page's pool,
  * UTF-8, as they will be sent; a box that can be typed into has room to
- * grow up to vcap.  A field that can be picked has a link number, and its
+ * grow up to vcap, and page_field_room gives it more.  A field that can be picked has a link number, and its
  * box is on the page at line, col, width cells wide. */
 typedef struct {
     u8  form, kind;
@@ -155,7 +179,9 @@ typedef struct {
     int   checked, untrusted;
     int   wanted_cert;                   /* refused us for want of a certificate: its alert */
     u8    note_col;
+    u8    cut;                           /* a box's text did not all fit: said */
     int   status, secure, pq;
+    ConnInfo conn;                       /* the secure page's connection, as it was */
     int   refresh;                       /* <meta refresh>: seconds, or 0   */
     u32   gen;                           /* counts every clearing: a new page */
     char  refresh_url[PAGE_HREF_MAX];    /* and where to, if not here again */
@@ -176,16 +202,47 @@ typedef struct {
 
 #define page_href(pg, i) ((pg)->hpool + (pg)->hat[i])   /* link i+1's address */
 void   page_clear(Page *pg);
+void web_replay(Page *pg, int id, u32 len, int html, const Url *run);
+void script_none(void);
+void script_restyle(Page *pg);           /* script.c: laid out by its styles, nothing run */                  /* script.c: the page shown runs nothing */
 void   cookie_set(const Url *u, const char *line);     /* a Set-Cookie's value */
 int    cookie_header(const Url *u, char *out, int cap); /* "Cookie: ...\r\n", or 0 */
 #define JAR_HEADER 16384                 /* room for a site's cookies in one request */
+extern char web_jar[JAR_HEADER];         /* where a request's Cookie line is made, then sent (web.c) */
 int    http_page(const char *url, Page *pg);
-int    http_load(const char *url, Page *pg, const u8 *post, int postlen);
+/* A server's answer code in human words (httpcode.c), with its official name
+ * ("" if it has none) and what it means technically.  http_code_line: the
+ * code, the name and the human words, for one line.  web_fail_says: the
+ * same for a page with no answer at all, from the note that says why. */
+const char *http_code_says(int status, const char **name, const char **tech);
+const char *web_fail_says(const char *why, const char **kind);
+void   http_code_line(char *out, u32 cap, int status);
+/* A form to send (POST): its type and length, and its bytes made as they
+ * go, so a long one needs no copy.  part(out, cap, 1) starts again from
+ * the first byte; each call fills out and says how many, 0 at the end.
+ * It reads the page's pool, which nothing changes until all of it is
+ * sent: the answer is read only after. */
+typedef struct { const char *type; u32 len; u32 (*part)(u8 *out, u32 cap, int first); } Post;
+int    http_load(const char *url, Page *pg, const Post *post);
 void   http_page_html(const char *html, Page *pg);
 void   http_fetch(const char *url);      /* into the terminal, as text      */
 void   page_field_show(Page *pg, int f); /* redraw a box after typing       */
+int    page_field_room(Page *pg, PageField *f, u32 need);   /* room for need bytes of value: 1, or 0 (full, said) */
+void   page_cut(Page *pg);                                  /* a box's text did not all fit: says so */
 
 void   browzer_run(const char *start);
+
+/* Ctrl+S (save.c): a file from the web into a folder of the inventory,
+ * chosen on the status line first; while that is open, every key is its. */
+#define UK_SAVE 2                        /* ctrl-s, as ui_key gives it */
+void   save_open(const char *url);
+int    save_active(void);
+int    save_typing(void);                /* a new folder's name is being typed */
+void   save_key(int k);
+const char *save_line(void);             /* the status line, or 0 */
+int    save_told(int seen);              /* the note is the save's: saving, or what came of it, until a key (seen) */
+u8     save_col(void);                   /* its colour: red when it says what failed */
+const char *save_keys(int w);            /* the keys under it, or 0 */
 
 /* What a page that is not a page is handed to.  browzer sets these; the
  * reader calls them.  start: its type, address, length if the server
@@ -208,6 +265,9 @@ extern void (*web_page_loaded)(Page *pg, const Url *u);
 /* A response's headers, a byte at a time, into a buffer: see web.c. */
 typedef struct { int len, line, skip; u32 last; } Head;
 int head_byte(Head *h, char *buf, int cap, u8 b);
+/* A chunked answer's payload, moved down in place (web.c): how much. */
+typedef struct { int st, line, done; u32 left; int over; } Chunk;   /* over: bytes came after its end */
+int dechunk(Chunk *c, u8 *p, int n);
 
 /* "Go there anyway" (a in browzer): the one site whose proof is not asked
  * for during that load, and the check set for each connection by it.
@@ -215,5 +275,30 @@ int head_byte(Head *h, char *buf, int cap, u8 b);
  * from another site -- is checked as always. */
 extern char web_unchecked[64];
 void web_check_for(const char *host);
+
+int web_stopped(void);                   /* esc stopped the page: nothing more of it starts by itself */
+int web_stop_said(void);                 /* the last thing asked of the network: esc stopped it */
+int web_read(u8 *b, int n, int wait_ms); /* a read that esc stops (web.c)  */
+
+/* A page's pictures (pic.c).  A shown picture's box holds, at its first
+ * inside cell, a blank of colour PIC_MARK whose `at` is the picture. */
+#define PIC_MARK 0xFE
+extern int pic_cw, pic_ch, pic_maxh;
+void pic_forget(void);
+void pic_halt(void);
+int  pic_find(const char *src, int room, int iw, int ih);
+const char *pic_state(int i, int *w, int *h);
+void pic_expect(int i, int pw, int ph, int *w, int *h);
+int  pic_next(Page *pg, int maxh, u8 *mem, u32 size);
+void pic_lose(void);
+void pic_paint(Page *pg, int top, int vh, int win_w, int hide);
+void script_relayout(Page *pg);
+
+/* Part of a file: set web_range_from (and web_range_to, the last byte, or
+ * 0 for the rest) before a fetch, and the request asks for those bytes
+ * alone.  web_ranges is 1 if the answer is that part (206, and its
+ * Content-Range starts there), 0 if not: the whole file, or no answer. */
+extern u32 web_range_from, web_range_to;
+extern int web_ranges;
 
 #endif

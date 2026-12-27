@@ -72,15 +72,17 @@ int tcp_read(u8 *buf, int max, int wait_ms)
     }
 }
 int tcp_done(void) { return s_sock >= 0 ? 0 : s_at >= s_len; }
+int tcp_pending(int wait_ms) { (void)wait_ms; return s_sock >= 0 ? 0 : (int)(s_len - s_at); }
 
 static void talk(int pq, int check)
 {
     static u8 page[4096];
+    static u32 part;                     /* a new site each time: what one input left, the next never shows */
     int i;
     kshim_reset();
     tls_offer_pq(pq);
     tls_check(check);
-    if (tls_connect("fuzz.test")) {
+    if (tls_connect("fuzz.test", ++part)) {
         tls_write((const u8 *)"GET / HTTP/1.0\r\n\r\n", 18);
         for (i = 0; i < 40 && tls_read(page, (int)sizeof page, 100) > 0; i++) { }
     }

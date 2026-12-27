@@ -7,17 +7,23 @@
  * sample lies: their sizes (stsz), how many to a chunk (stsc), and where
  * each chunk starts (stco, co64).  mdat holds the samples themselves.
  *
- * Played as the bytes arrive: the index is read when it is whole, then the
- * samples taken in order, skipping what lies between (another track's, in
- * a video), each handed to aac.c as a bare block.  So the index must come
- * before the samples ("fast start", as podcasts and shops send them); a
- * file with it at the end plays only when all of it is in hand.
+ * The samples are taken in order, skipping what lies between (another
+ * track's, in a video), each handed to aac.c as a bare block.  The index
+ * says where each moment lies, so a jump lands on the very block
+ * (mp4_seek).  Only the first AAC track is played.
  *
- * The index is copied out -- two bytes a sample, four a chunk -- into
- * memory the app lends (mp4_room), or, without that, into a small table
- * here that holds a few minutes.  Only the first AAC track is played.
+ * The index is not copied out: each table is read where it lies, a
+ * window of it at a time -- out of the bytes in hand (a whole file, or
+ * the piece just read), or, where the file can be read anywhere (the
+ * player's), by asking for that piece (mp4_want, mp4_got).  So a file of
+ * any length plays and jumps, index first or last: 4 GB less a byte,
+ * FAT32's most, has an index of tens of MB.  A stream read once
+ * (browzer's) has its index copied whole into memory lent (mp4_room).
  * ===========================================================================
  */
+/* Small rather than fast (the player is built -O2): a few hundred cycles
+ * a block here, against aac.c's hundred thousand. */
+#pragma GCC optimize ("Os")
 #include "decode.h"
 
 void *memcpy(void *d, const void *s, u32 n);
@@ -106,19 +112,12 @@ static int esds(const u8 *p, u32 n, Mp4Sound *s)
     return 1;
 }
 
-int mp4_sound(const u8 *trak, u32 n, Mp4Sound *s)
+/* An stsd box's body (dl bytes): its first sample entry, mp3 or AAC. */
+static int stsd(const u8 *b, u32 dl, Mp4Sound *s)
 {
-    u32 l, k, dl, sl, el;
-    const u8 *mdia = mp4_in(trak, n, "mdia", &l), *b, *e;
-    if (!mdia) return 0;
-    b = mp4_in(mdia, l, "hdlr", &k);
-    if (!b || k < 12 || !is4(b + 8, "soun")) return 0;
-    b = mp4_in(trak, n, "tkhd", &k);
-    if (!b || k < 24) return 0;
-    s->track = be32(b + (b[0] == 1 ? 20 : 12));
-    if (!(b = mp4_in(mdia, l, "minf", &dl)) || !(b = mp4_in(b, dl, "stbl", &dl)) ||
-        !(b = mp4_in(b, dl, "stsd", &dl)) || dl < 8 + 8 + 28)
-        return 0;
+    u32 sl, k, el, wl;
+    const u8 *e;
+    if (dl < 8 + 8 + 28) return 0;
     b += 8; dl -= 8;                                 /* the first sample entry */
     sl = be32(b);
     if (sl < 8 + 28 || sl > dl) return 0;
@@ -128,182 +127,316 @@ int mp4_sound(const u8 *trak, u32 n, Mp4Sound *s)
     if (8 + k > sl) return 0;
     e = mp4_in(b + 8 + k, sl - 8 - k, "esds", &el);
     if (!e) {                                        /* QuickTime's way: inside a wave box */
-        const u8 *w = mp4_in(b + 8 + k, sl - 8 - k, "wave", &dl);
-        e = w ? mp4_in(w, dl, "esds", &el) : 0;
+        const u8 *w = mp4_in(b + 8 + k, sl - 8 - k, "wave", &wl);
+        e = w ? mp4_in(w, wl, "esds", &el) : 0;
     }
     return e && esds(e, el, s);
 }
 
-/* ---- a file, as it arrives ---------------------------------------------------- */
-#define OWN_MAX (24u << 10)                  /* the table here: about four minutes of samples */
-static u8  s_own[OWN_MAX];
-static u8 *s_lent;
-static u32 s_lent_cap;
+int mp4_sound(const u8 *trak, u32 n, Mp4Sound *s)
+{
+    u32 l, k, dl;
+    const u8 *mdia = mp4_in(trak, n, "mdia", &l), *b;
+    if (!mdia) return 0;
+    b = mp4_in(mdia, l, "hdlr", &k);
+    if (!b || k < 12 || !is4(b + 8, "soun")) return 0;
+    b = mp4_in(trak, n, "tkhd", &k);
+    if (!b || k < 24) return 0;
+    s->track = be32(b + (b[0] == 1 ? 20 : 12));
+    return (b = mp4_in(mdia, l, "minf", &dl)) && (b = mp4_in(b, dl, "stbl", &dl)) &&
+           (b = mp4_in(b, dl, "stsd", &dl)) && stsd(b, dl, s);
+}
 
-void mp4_room(u8 *room, u32 cap) { s_lent = room; s_lent_cap = cap; }
+/* ---- a file -------------------------------------------------------------------- */
+static u8 *s_room;
+static u32 s_room_cap;
+
+/* The tables' windows: the file's bytes from `from`, n of them. */
+static u8 s_wz[16384], s_wo[4096], s_wc[4096];
+static struct { u8 *b; u32 cap, from, n; } W[3] = { { s_wz, sizeof s_wz, 0, 0 }, { s_wo, sizeof s_wo, 0, 0 }, { s_wc, sizeof s_wc, 0, 0 } };
+enum { WZ, WO, WC };                     /* the sizes' (and the boxes', while it opens), the chunks', the runs' */
 
 static struct {
-    u8  *mem;                            /* where the index went            */
-    u16 *size;                           /* each sample's length            */
-    u32 *chunk;                          /* each chunk's place in the file  */
-    u32 *run;                            /* stsc: first chunk (from 1), samples a chunk */
+    AudioIn *in;
+    u32 copy0, copyn;                    /* the index copied to s_room: the file's bytes from copy0 */
+    int want, asked, dead;               /* a window to fill (1 + which), the one asked for; it would not read */
+    u32 want_at, want_end, asked_at, asked_end;
+    u32 zat, cat, oat, oes;              /* where the sizes, the runs and the chunks' places begin; a place's bytes */
     u32 nsamp, nchunk, nrun, fixed;      /* fixed: every sample this long, or 0 */
-    u32 abs;                             /* the file's offset of in->pos    */
-    u32 i, c, in_c, left_c, at;          /* the next sample, its chunk, which in the chunk, how many left, where */
+    u32 rate;                            /* samples a second (1024 to a block) */
+    u32 i, c, left, at;                  /* the next block, its chunk, how many left in it, where */
+    u32 r, rnext, rper;                  /* the run of chunks alike: the chunk after it (from 0), blocks a chunk */
+    u32 sk, sph, sr, ss, sc, si, sat, send, sper;   /* a jump on its way to block sk: how far it has got */
+    int walking, has;                    /* the boxes being read; what the track has shown */
+    u32 wpos, mend, tend;                /* the next box, moov's end, the track's */
+    Mp4Sound snd;
 } X;
 
-/* The sample table of the AAC track, copied out.  0 if there is none or it
- * will not fit. */
-static int take_index(const u8 *moov, u32 n, Mp4Sound *s)
+static u32 s_later, s_samples;           /* a stream's index after its samples: where they end, begin */
+
+void mp4_room(u8 *room, u32 cap)
 {
-    u32 at = 0, tl, l, k, cap, need, j;
-    const u8 *trak, *st, *b;
-    while ((trak = mp4_box(moov, n, &at, "trak", &tl, 0))) {
-        int is64 = 0;
-        if (!mp4_sound(trak, tl, s) || s->mp3) continue;
-        if (!(st = mp4_in(trak, tl, "mdia", &l)) || !(st = mp4_in(st, l, "minf", &l)) || !(st = mp4_in(st, l, "stbl", &l)))
-            continue;
-        {
-            u32 zl, cl, ol;
-            const u8 *z = mp4_in(st, l, "stsz", &zl), *c = mp4_in(st, l, "stsc", &cl), *o = mp4_in(st, l, "stco", &ol);
-            if (!o) { o = mp4_in(st, l, "co64", &ol); is64 = 1; }
-            if (!z || !c || !o || zl < 12 || cl < 8 || ol < 8) continue;
-            X.fixed = be32(z + 4);
-            X.nsamp = be32(z + 8);
-            X.nrun = be32(c + 4);
-            X.nchunk = be32(o + 4);
-            if (X.nrun > (cl - 8) / 12 || X.nchunk > (ol - 8) / (is64 ? 8 : 4) || !X.nrun || !X.nchunk) continue;
-            if (!X.fixed && X.nsamp > (zl - 12) / 4) continue;
-            X.mem = s_lent ? s_lent : s_own;
-            cap = s_lent ? s_lent_cap : OWN_MAX;
-            need = (X.fixed ? 0 : X.nsamp * 2) + X.nchunk * 4 + X.nrun * 8;
-            if (X.nsamp > 0x10000000u || need > cap) return 0;
-            X.chunk = (u32 *)X.mem;
-            X.run = X.chunk + X.nchunk;
-            X.size = (u16 *)(X.run + 2 * X.nrun);
-            for (j = 0; j < X.nchunk; j++) {
-                b = o + 8 + j * (is64 ? 8 : 4);
-                if (is64 && be32(b)) return 0;       /* past 4 GB */
-                X.chunk[j] = be32(b + (is64 ? 4 : 0));
-            }
-            for (j = 0; j < X.nrun; j++) { X.run[2 * j] = be32(c + 8 + j * 12); X.run[2 * j + 1] = be32(c + 12 + j * 12); }
-            if (!X.fixed)
-                for (j = 0; j < X.nsamp; j++) { k = be32(z + 12 + j * 4); X.size[j] = (u16)(k > 8192 ? 0 : k); }
-            else if (X.fixed > 8192) return 0;
-            return 1;
-        }
-    }
+    if (room != s_room) X.copyn = 0;     /* an index copied to the room before: gone */
+    s_room = room; s_room_cap = cap; X.walking = 0; X.want = X.asked = 0;
+}
+
+/* The file's bytes [a, a + n): where they are in hand, or 0 and window w
+ * wanted from there. */
+static const u8 *need(u32 a, u32 n, int w)
+{
+    AudioIn *in = X.in;
+    u32 k;
+    if ((k = a - in->base) < in->len && in->len - k >= n) return in->buf + k;
+    if ((k = a - X.copy0) < X.copyn && X.copyn - k >= n) return s_room + k;
+    if ((k = a - W[w].from) < W[w].n && W[w].n - k >= n) return W[w].b + k;
+    if (n > W[w].cap - 2047) X.dead = 1;            /* more than a window holds */
+    X.want = w + 1; X.want_at = a; X.want_end = a + n;
     return 0;
 }
 
-/* Samples in chunk c (from 0), by the runs. */
-static u32 per_chunk(u32 c)
+/* Bytes not in hand: AUDIO_MORE while they can come (read, or more of a
+ * stream while it opens), else 0. */
+static int whole(void) { return X.in->done && !X.in->base; }   /* all of the file in hand */
+
+static int miss(void)
 {
-    u32 r, n = 0;
-    for (r = 0; r < X.nrun && X.run[2 * r] <= c + 1; r++) n = X.run[2 * r + 1];
-    return n;
+    if (X.dead) return 0;
+    if (!s_room && !whole()) return AUDIO_MORE;   /* to be read: mp4_want */
+    X.want = 0;
+    return X.walking && !X.in->done ? AUDIO_MORE : 0;
 }
 
-/* Moves to the next sample: X.at is where it lies. */
-static void next_place(void)
+u8 *mp4_want(u32 *from, u32 *n)
 {
-    while (X.left_c == 0) {
-        if (++X.c >= X.nchunk) { X.i = X.nsamp; return; }
-        X.left_c = per_chunk(X.c);
-        X.at = X.chunk[X.c];
-    }
+    if (!X.want || X.dead) return 0;
+    X.asked = X.want; X.asked_end = X.want_end;
+    *from = X.asked_at = X.want_at & ~2047u;
+    *n = W[X.want - 1].cap;
+    return W[X.want - 1].b;
 }
 
-static void begin_samples(void)
+void mp4_got(u32 n)
 {
-    X.i = 0; X.c = 0;
-    X.left_c = per_chunk(0);
-    X.at = X.chunk[0];
-    next_place();
+    int w = X.asked - 1;
+    if (w < 0) return;
+    W[w].from = X.asked_at; W[w].n = n;
+    if (X.asked_end - X.asked_at > n) X.dead = 1;     /* the file ends before them */
+    X.want = X.asked = 0;
 }
 
-/* Steps in->pos on by k bytes (they are there). */
-static void step(AudioIn *in, u32 k) { in->pos += k; X.abs += k; }
-
-/* Looks through the boxes from in->pos, using none of them, for the
- * index.  1 with in->pos moved to where the samples are to be looked for
- * (just past the index, or the start of mdat if that came first), 0 if
- * there is no index to be had, or AUDIO_MORE. */
-static int find_index(AudioIn *in, Mp4Sound *s)
+/* The boxes from X.wpos, to the end of the first track of AAC that has
+ * its tables: 1, 0 if there is none, or miss()'s AUDIO_MORE. */
+static int walk(void)
 {
-    u32 at = 0, n = in->len - in->pos;
-    const u8 *p = in->buf + in->pos;
     for (;;) {
-        u32 sz, h = 8;
-        if (n - at < 16 && !in->done) return AUDIO_MORE;
-        if (n - at < 8) return 0;
-        sz = be32(p + at);
-        if (sz == 1) { if (n - at < 16 || be32(p + at + 8)) return 0; sz = be32(p + at + 12); h = 16; }
-        else if (sz == 0) sz = 0xFFFFFFFFu;          /* to the end of the file */
-        if (sz < h) return 0;
-        if (is4(p + at + 4, "moov")) {
-            if (sz > n - at) return in->done ? 0 : AUDIO_MORE;
-            if (!take_index(p + at + h, sz - h, s)) return 0;
-            in->pos += at + sz; X.abs = at + sz;
-            return 1;
+        u32 at = X.wpos, sz, h = 8, l;
+        const u8 *p, *t;
+        if (X.tend && at >= X.tend) {                /* a track's end */
+            if (X.has == 31) return 1;
+            X.tend = 0;
         }
-        if (is4(p + at + 4, "mdat")) {
-            /* The samples first: the index is after them, so all of it must be here. */
-            u32 k = at, l;
-            const u8 *t, *m;
-            if (!in->done) return 0;
-            while ((m = mp4_box(p, n, &k, 0, &l, &t)))
-                if (is4(t, "moov")) {
-                    if (!take_index(m, l, s)) return 0;
-                    in->pos += at; X.abs = at;
-                    return 1;
+        if (X.mend && at >= X.mend) return 0;
+        if (!(p = need(at, 8, WZ))) return miss();
+        sz = be32(p);
+        if (sz == 1) {                               /* a 64-bit size */
+            if (!(p = need(at, 16, WZ))) return miss();
+            if (be32(p + 8)) return 0;
+            sz = be32(p + 12); h = 16;
+        }
+        if (sz < h || sz > 0xFFFFFFFFu - at) return 0;   /* 0 too: to the file's end, no index after it */
+        t = p + 4; l = sz - h;
+        X.wpos = at + sz;                            /* past it, unless it is gone into */
+        if (!X.mend) {                               /* the top: moov, past all else */
+            if (!is4(t, "moov")) {
+                if (s_room && !X.in->done && is4(t, "mdat")) {   /* a stream: the index after the samples (mp4_later) */
+                    s_samples = at; s_later = at + sz;
+                    return 0;
                 }
-            return 0;
+                continue;
+            }
+            if (s_room && !whole()) {                /* a stream: all of it, copied */
+                if (!(p = need(at, sz, WZ))) return miss();
+                if (sz > s_room_cap) return 0;
+                memcpy(s_room, p, sz);
+                X.copy0 = at; X.copyn = sz;
+            }
+            X.mend = at + sz;
+        } else if (is4(t, "trak")) {
+            X.tend = at + sz; X.has = 0;
+        } else if (!X.tend) {
+            continue;
+        } else if (is4(t, "hdlr") || is4(t, "stsd")) {
+            if (sz > 8192) continue;
+            if (!(p = need(at, sz, WZ))) return miss();
+            if (t[3] == 'r' ? l >= 12 && is4(p + h + 8, "soun") : stsd(p + h, l, &X.snd) && !X.snd.mp3)
+                X.has |= t[3] == 'r' ? 1 : 2;
+            continue;
+        } else if (is4(t, "stsz") || is4(t, "stsc") || is4(t, "stco") || is4(t, "co64")) {
+            u32 b = at + h, e;
+            if (l < 12) continue;
+            if (!(p = need(b, 12, WZ))) return miss();
+            e = be32(p + 4);                         /* stsz: every sample's size, or 0; the rest: how many */
+            if (t[3] == 'z') {
+                X.fixed = e; X.nsamp = be32(p + 8); X.zat = b + 12;
+                if (X.nsamp > 0x10000000u || e > 8192 || (!e && X.nsamp > (l - 12) / 4)) continue;
+            } else if (t[3] == 'c') {
+                X.nrun = e; X.cat = b + 8;
+                if (!e || e > (l - 8) / 12) continue;
+            } else {
+                X.oes = t[3] == '4' ? 8 : 4;         /* co64: the low half (FAT32's files are under 4 GB) */
+                X.nchunk = e; X.oat = b + 8 + X.oes - 4;
+                if (!e || e > (l - 8) / X.oes) continue;
+            }
+            X.has |= t[3] == 'z' ? 4 : t[3] == 'c' ? 8 : 16;
+            continue;
+        } else if (!is4(t, "mdia") && !is4(t, "minf") && !is4(t, "stbl")) {
+            continue;
         }
-        if (sz > n - at) return in->done ? 0 : AUDIO_MORE;   /* something else first, not all here yet */
-        at += sz;
+        X.wpos = at + h;                             /* into it */
     }
+}
+
+/* The cursor on a block (X.at where it lies), or past the last; 0 while
+ * a table's bytes are wanted. */
+static int place(void)
+{
+    const u8 *p;
+    while (!X.left) {
+        u32 nc = X.c + 1, r = X.r + 1;
+        if (nc >= X.nchunk || (nc >= X.rnext && r >= X.nrun)) { X.i = X.nsamp; return 1; }
+        if (nc >= X.rnext) {                         /* the next run of chunks alike */
+            if (!(p = need(X.cat + r * 12, r + 1 < X.nrun ? 24 : 12, WC))) return 0;
+            X.r = r; X.rper = be32(p + 4);
+            X.rnext = r + 1 < X.nrun ? be32(p + 12) - 1 : X.nchunk;
+            continue;
+        }
+        if (!(p = need(X.oat + nc * X.oes, 4, WO))) return 0;
+        X.c = nc; X.at = be32(p); X.left = X.rper;
+    }
+    return 1;
 }
 
 static int mp4_decode(Decoder *d, AudioIn *in, s16 *out, int max)
 {
     int n = 0;
-    (void)d;
+    const u8 *p;
+    X.in = in;
+    if (d->stereo) max &= ~1;            /* stereo: whole pairs */
     while (n < max) {
-        u32 len, avail;
+        u32 len, avail, abs = in->base + in->pos;    /* where in->pos is in the file */
         int k = aac_take(out + n, max - n);
         if (k) { n += k; continue; }
+        if (!place()) return n ? n : miss();
         if (X.i >= X.nsamp) return n ? n : AUDIO_END;
-        len = X.fixed ? X.fixed : X.size[X.i];
-        if (X.at < X.abs) {                          /* behind us: not to be had */
-            X.at += len; X.i++; X.left_c--; next_place();
+        if (X.fixed) len = X.fixed;
+        else if (!(p = need(X.zat + X.i * 4, 4, WZ))) return n ? n : miss();
+        else len = be32(p);
+        if (X.at < abs || len > 8192) {              /* behind us, or not a block: passed over */
+            X.at += len; X.i++; X.left--;
             continue;
         }
         avail = in->len - in->pos;
-        if (X.at > X.abs) {                          /* pass over what lies between */
-            u32 gap = X.at - X.abs;
-            step(in, gap < avail ? gap : avail);
-            if (gap > avail) return n ? n : (in->done ? AUDIO_END : AUDIO_MORE);
-            avail = in->len - in->pos;
+        if (X.at > abs) {                            /* pass over what lies between */
+            u32 gap = X.at - abs;
+            if (gap > avail) {
+                if (gap - avail > 65536 && !s_room && !in->done) in->jump = X.at;   /* far: straight there */
+                in->pos = in->len;
+                return n ? n : (in->done ? AUDIO_END : AUDIO_MORE);
+            }
+            in->pos += gap; avail -= gap;
         }
         if (len > avail) return n ? n : (in->done ? AUDIO_END : AUDIO_MORE);
-        if (len) (void)aac_raw(in->buf + in->pos, len);
-        step(in, len);
-        X.at += len; X.i++; X.left_c--;
-        next_place();
+        if (len) (void)aac_raw(in->buf + in->pos, len, d->stereo);
+        in->pos += len;
+        X.at += len; X.i++; X.left--;
     }
     return n;
 }
 
-/* An MP4 file starting at in->pos: ready once its index is read. */
+/* The block ms in: the cursor set to it, and where it lies; MP4_WAIT
+ * while the tables' bytes are read (asked again then, it goes on). */
+static u32 mp4_seek(Decoder *d, u32 ms)
+{
+    u32 k = (u32)((double)ms * (double)X.rate / 1024000.0);
+    const u8 *p;
+    (void)d;
+    if (k >= X.nsamp) return 0xFFFFFFFFu;
+    if (k != X.sk) { X.sk = k; X.sph = 0; X.sr = 0; X.ss = 0; }
+    while (!X.sph) {                                 /* the runs of chunks alike, to k's */
+        u32 first, end, per;
+        unsigned long long all;
+        if (X.sr >= X.nrun) { X.sk = 0xFFFFFFFFu; return 0xFFFFFFFFu; }
+        if (!(p = need(X.cat + X.sr * 12, X.sr + 1 < X.nrun ? 24 : 12, WC))) goto wait;
+        first = be32(p) - 1; per = be32(p + 4);
+        end = X.sr + 1 < X.nrun ? be32(p + 12) - 1 : X.nchunk;
+        if (end > X.nchunk) end = X.nchunk;
+        if (first < end && per) {
+            all = (unsigned long long)(end - first) * per;
+            if (k - X.ss < all) {
+                X.sc = first + (k - X.ss) / per;
+                X.si = k - (k - X.ss) % per;         /* the chunk's first block */
+                X.send = end; X.sper = per;
+                X.sph = 1;
+                break;
+            }
+            X.ss += (u32)all;
+        }
+        X.sr++;
+    }
+    if (X.sph == 1) {                                /* where the chunk begins */
+        if (!(p = need(X.oat + X.sc * X.oes, 4, WO))) goto wait;
+        X.sat = be32(p); X.sph = 2;
+    }
+    if (X.fixed) { X.sat += (k - X.si) * X.fixed; X.si = k; }
+    for (; X.si < k; X.si++) {                       /* and the blocks before it there */
+        if (!(p = need(X.zat + X.si * 4, 4, WZ))) goto wait;
+        X.sat += be32(p);
+    }
+    X.left = X.sper - (k - X.ss) % X.sper;
+    X.i = k; X.c = X.sc; X.r = X.sr; X.rnext = X.send; X.rper = X.sper; X.at = X.sat;
+    X.sk = 0xFFFFFFFFu;
+    aac_raw_flush();
+    return X.at;
+wait:
+    return miss() == AUDIO_MORE ? MP4_WAIT : 0xFFFFFFFFu;
+}
+
+static int ready(Decoder *d)
+{
+    if (!aac_raw_open(X.snd.sfi, X.snd.ch, d)) return 0;
+    X.i = 0; X.c = X.r = 0xFFFFFFFFu; X.rnext = 0; X.left = 0; X.sk = 0xFFFFFFFFu;
+    d->kind = "AAC (MP4)";
+    X.rate = (u32)aac_rate(X.snd.sfi);
+    d->len_ms = (u32)((double)X.nsamp * 1024000.0 / (double)X.rate);   /* 1024 samples a block */
+    d->decode = mp4_decode;
+    d->seek = mp4_seek;
+    return 1;
+}
+
+/* An MP4 file starting at in->pos: ready once its index is found.  Called
+ * again after AUDIO_MORE, it goes on where it was. */
 int mp4_open(AudioIn *in, Decoder *d)
 {
-    Mp4Sound s;
-    int r = find_index(in, &s);
-    if (r != 1) return r;
-    if (!aac_raw_open(s.sfi, s.ch, d)) return 0;
-    begin_samples();
-    d->kind = "AAC (MP4)";
-    d->decode = mp4_decode;
-    return 1;
+    int r;
+    X.in = in;
+    if (!X.walking) {
+        X.walking = 1;
+        X.wpos = in->base + in->pos; X.mend = X.tend = 0;
+        X.copyn = 0; X.dead = 0; X.want = X.asked = 0;
+        W[0].n = W[1].n = W[2].n = 0;
+        s_later = 0;
+    }
+    r = walk();
+    if (r == AUDIO_MORE) return r;
+    X.walking = 0;
+    return r == 1 && ready(d);
+}
+
+u32 mp4_later(u32 *samples) { *samples = s_samples; return s_later; }
+
+/* The bytes after a stream's samples, all of them: the index among them. */
+int mp4_index(AudioIn *in, Decoder *d)
+{
+    X.walking = 0;
+    return mp4_open(in, d) == 1;
 }

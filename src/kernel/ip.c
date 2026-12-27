@@ -111,7 +111,7 @@ int ip_apply_saved(void)
     if (!store_net_get(&how, &a, &m, &g, &d) || how != 1 || !a) return 0;
     ip_configure(a, m, g);
     ip_set_dns(d, 53);
-    clock_from_network();
+    clock_wanted();                      /* at the first connection (rtc.c) */
     return 1;
 }
 
@@ -386,7 +386,8 @@ static u32 s_xid;
 static int s_dhcp;                       /* 1 waiting offer, 2 ack, 3 done */
 static u32 s_off_ip, s_off_server, s_off_mask, s_off_gw, s_off_dns;
 
-static int dhcp_send(int type)
+#define SMALL __attribute__((optimize("Os")))   /* once a call, the wait is the network: small */
+SMALL static int dhcp_send(int type)
 {
     u8 b[320];
     const u8 *mac = net_mac();
@@ -471,15 +472,17 @@ static void take_dhcp(const u8 *p, int len)
 
 /* Three tries, each waiting a little longer: a second, then two, then
  * three.  A router answers in a few milliseconds; a network with no DHCP
- * server at all costs six seconds to find out, once. */
-int ip_dhcp(void)
+ * server at all costs six seconds to find out, once (twelve at most, with
+ * a server that offers and never confirms).  The screen goes on being
+ * drawn meanwhile, so what was said before asking can be read. */
+SMALL int ip_dhcp(void)
 {
     int attempt;
     const u8 *mac = net_mac();
 
     if (!net_ready()) return 0;
 
-    for (attempt = 0; attempt < 3; attempt++) {
+    for (attempt = 0; attempt < 3 && !net_stop_asked(); attempt++) {   /* Esc (conn.c): no more of it */
         u32 until;
 
         s_xid = (g_cpu_mhz ? tsc32() : g_ticks * 2654435761u) ^
@@ -487,16 +490,16 @@ int ip_dhcp(void)
         s_dhcp = 1;
         if (!dhcp_send(DHCP_DISCOVER)) return 0;
         until = ms_now() + 1000u * (u32)(attempt + 1);
-        while (!due(until) && s_dhcp == 1) ip_poll();
+        while (!due(until) && s_dhcp == 1 && !net_stop_asked()) main_pump(0);   /* answers the card too */
         if (s_dhcp != 2) continue;
 
         if (!dhcp_send(DHCP_REQUEST)) return 0;
         until = ms_now() + 2000;
-        while (!due(until) && s_dhcp == 2) ip_poll();
+        while (!due(until) && s_dhcp == 2 && !net_stop_asked()) main_pump(0);
         if (s_dhcp == 3) {
             s_arp_next = 0;
             memset8((u8 *)s_arp, 0, sizeof s_arp);
-            clock_from_network();
+            clock_wanted();              /* at the first connection (rtc.c) */
             return 1;
         }
     }
@@ -567,7 +570,7 @@ static void take_dns(const u8 *p, int len)
 }
 
 /* Returns the address, or 0. */
-u32 ip_lookup(const char *name)
+SMALL u32 ip_lookup(const char *name)
 {
     static u8 q[300];                    /* kept: take_dns compares the answer with it */
     int n = 12, i, start;
@@ -603,12 +606,12 @@ u32 ip_lookup(const char *name)
     put16(q + n, 1); n += 2;             /* on the internet                */
     s_dns_q = q + 12; s_dns_qlen = n - 12;
 
-    for (i = 0; i < 2; i++) {
+    for (i = 0; i < 2 && !net_stop_asked(); i++) {
         s_dns_got = 0;
         s_dns_done = 0;
         if (!udp_send(s_dns, s_dns_port, s_dns_srv_port, q, n)) return 0;
         until = ms_now() + 2000;
-        while (!due(until) && !s_dns_done) ip_poll();
+        while (!due(until) && !s_dns_done && !net_stop_asked()) { ip_poll(); busy_breathe(); }   /* the screen moves meanwhile */
         if (s_dns_done) { s_dns_port = 0; return s_dns_got; }
     }
     s_dns_port = 0;                      /* nobody is waiting any more     */
@@ -645,7 +648,7 @@ int ip_udp_ask(u32 to, u16 port, const u8 *q, int qlen, u8 *ans, int max, int wa
     s_ask_port = (u16)(49152 + (r & 0x3FFF));
     if (!udp_send(to, s_ask_port, port, q, qlen)) { s_ask_port = 0; return 0; }
     until = ms_now() + (u32)wait_ms;
-    while (!due(until) && !s_ask_len) ip_poll();
+    while (!due(until) && !s_ask_len && !net_stop_asked()) { ip_poll(); busy_breathe(); }   /* the screen moves meanwhile */
     s_ask_port = 0;
     return s_ask_len > 0 ? s_ask_len : 0;
 }
@@ -782,10 +785,10 @@ const u8 *ip_route(u32 to, int wait_ms)
         return 0;
     }
 
-    for (tries = 0; tries < 3; tries++) {
+    for (tries = 0; tries < 3 && !net_stop_asked(); tries++) {
         arp_ask(target);
         until = ms_now() + (u32)(wait_ms / 3);
-        while (!due(until)) {
+        while (!due(until) && !net_stop_asked()) {
             ip_poll();
             mac = arp_lookup(target);
             if (mac) return mac;
@@ -797,7 +800,7 @@ const u8 *ip_route(u32 to, int wait_ms)
 /* ---- ping -------------------------------------------------------------
  * Returns how long it took in milliseconds, or -1.
  */
-int ip_ping(u32 to, int seq, int wait_ms)
+SMALL int ip_ping(u32 to, int seq, int wait_ms)
 {
     u8 f[64];
     const u8 *mac;

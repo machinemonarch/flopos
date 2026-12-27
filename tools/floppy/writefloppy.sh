@@ -10,6 +10,8 @@
 #                                        that is used
 #   tools/floppy/writefloppy.sh --fresh         do not carry documents, the journal
 #                                        and settings over from the disk
+#   tools/floppy/writefloppy.sh --wire          the serial wire on from the first start
+#                                        (for testing over it; a release has it off)
 #   tools/floppy/writefloppy.sh --dev           write your own build (dist/flopos.img)
 #                                        instead of the newest release
 #   tools/floppy/writefloppy.sh --no-verify     skip the read-back (saves about 50 s);
@@ -56,6 +58,7 @@ ASSUME_YES=0
 LOWLEVEL=0
 FULL=0
 FRESH=0
+WIRE=0
 NOVERIFY=0
 
 die()  { printf '\n  %s\n\n' "$*" >&2; exit 1; }
@@ -68,10 +71,11 @@ while [ $# -gt 0 ]; do
         --lowlevel)    LOWLEVEL=1 ;;
         --full)        FULL=1 ;;
         --fresh)       FRESH=1 ;;
+        --wire)        WIRE=1 ;;
         --no-verify)   NOVERIFY=1 ;;
         -i|--image)    shift; IMAGE="${1:-}" ;;
         --dev)         IMAGE="$ROOT/dist/flopos.img" ;;
-        -h|--help)     sed -n '2,22p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
+        -h|--help)     sed -n '2,24p' "${BASH_SOURCE[0]}" | sed 's/^# \{0,1\}//'; exit 0 ;;
         /dev/*)        DEVICE="$1" ;;
         *)             die "I don't understand '$1'. Try --help." ;;
     esac
@@ -140,7 +144,7 @@ for d in src data; do
     fi
 done
 if [ -z "$newer" ]; then
-    for f in "$root/tools/build/mkimage.py" "$root/tools/build/mkfont.py" "$root/README.md"; do
+    for f in "$root/tools/build/mkimage.py" "$root/tools/build/mkfont.py"; do
         if [ -f "$f" ] && [ "$f" -nt "$IMAGE" ]; then newer="$f"; break; fi
     done
 fi
@@ -341,6 +345,19 @@ if [ "$LOWLEVEL" -eq 1 ]; then
     fi
 fi
 
+# --- the wire on, when asked ------------------------------------------------
+if [ "$WIRE" -eq 1 ]; then
+    python3 "$ROOT/tools/build/wireon.py" "$SNAP" || die "Could not turn the wire on in the image. Nothing was written."
+fi
+
+# --- this floppy's own number ---------------------------------------------
+# Every floppy written gets a new volume serial (boot sector byte 39), so
+# FLOPOS can tell it from any other, even one made from the same image:
+# it saves only to the floppy it started from.
+od -An -N4 -tx1 /dev/urandom | tr -d ' \n' | xxd -r -p \
+    | dd of="$SNAP" bs=1 seek=39 count=4 conv=notrunc status=none \
+    || die "Could not give the floppy its own number. Nothing was written."
+
 # --- write ----------------------------------------------------------------
 # bs=36k is two full cylinders per USB transaction. At bs=512 a USB floppy
 # spends all its time on per-command latency and takes about four times
@@ -357,6 +374,8 @@ if [ "$NOVERIFY" -eq 1 ]; then
 elif step "Reading it back to check every sector written"; cmp -n "$WRITE_BYTES" "$SNAP" "$DEVICE"; then
     note ""
     note "  VERIFIED. All $WRITE_BYTES bytes match."
+    # What the floppy now holds, for tools/laptop/push.py to send only what changes.
+    mkdir -p "$ROOT/logs" && cp -- "$SNAP" "$ROOT/logs/laptop.img"
     # The copy of the old floppy's files is no longer needed.  Only ever
     # a folder this script made itself, by its own name.
     case "$KEEPDIR" in

@@ -97,6 +97,31 @@ typedef struct {
 } StateHdr;
 
 static u32 s_boots;
+
+/* Which floppy is FLOPOS's own: the one it started from.  Its number
+ * (fs_serial) and what its STATE.BIN says now (the boots count it holds,
+ * ~0 while it holds none).  A save goes only to a floppy that matches
+ * both: another one, even one made from the same image, is never
+ * written behind the user's back. */
+static u32 s_serial, s_disk_boots;
+static u8 *s_peek;                       /* one sector, to look before writing */
+
+static u32 hdr_mark(const StateHdr *h)
+{
+    return (h->magic[0] == 'F' && h->magic[1] == 'L' && h->version == 1) ? h->boots : ~0u;
+}
+
+/* Is the floppy in the drive FLOPOS's own, its STATE.BIN at sl?  A hard
+ * disk always is: it cannot be swapped.  whole 0: the number alone (an
+ * app has just written STATE.BIN itself). */
+static int own_disk(u32 sl, int whole)
+{
+    if (disk_is_hard()) return 1;
+    if (fs_serial() != s_serial) return 0;
+    if (!whole) return 1;
+    if (!s_peek || !disk_read_run(sl, 1, s_peek)) return 0;
+    return hdr_mark((const StateHdr *)s_peek) == s_disk_boots;
+}
 u32 store_boots(void) { return s_boots; }
 
 /* Settings live at the far end of STATE.BIN, each with its own mark and
@@ -182,6 +207,37 @@ int store_keys_set(const char *code)
     for (i = 0; i < 3 && code[i]; i++) s_keys->code[i] = code[i];
     for (i = 0; i < 15 && FLOPOS_VERSION[i]; i++) s_keys->version[i] = FLOPOS_VERSION[i];
     s_keys->sum = keys_sum(s_keys);
+    s_state_dirty = 1;
+    return store_save();
+}
+
+/* The small choices made at the shell -- music, its rhythm, gibson, the
+ * mood, the quirks -- as one word, so they outlast a restart. */
+typedef struct {
+    char magic[4];                       /* "PREF"                         */
+    u32  bits;                           /* store_prefs_set's word         */
+    u32  sum;
+} SavedPrefs;
+
+static SavedPrefs *s_prefs;
+
+int store_prefs_get(u32 *bits)
+{
+    if (!s_ready || !s_prefs) return 0;
+    if (s_prefs->magic[0] != 'P' || s_prefs->magic[1] != 'R' || s_prefs->magic[2] != 'E' ||
+        s_prefs->magic[3] != 'F' || s_prefs->sum != (s_prefs->bits ^ 0x50524546u)) return 0;
+    *bits = s_prefs->bits;
+    return 1;
+}
+
+int store_prefs_set(u32 bits)
+{
+    u32 had;
+    if (!s_ready || !s_prefs) return 0;
+    if (store_prefs_get(&had) && had == bits) return 1;      /* no spin for nothing */
+    s_prefs->magic[0] = 'P'; s_prefs->magic[1] = 'R'; s_prefs->magic[2] = 'E'; s_prefs->magic[3] = 'F';
+    s_prefs->bits = bits;
+    s_prefs->sum = bits ^ 0x50524546u;
     s_state_dirty = 1;
     return store_save();
 }
@@ -288,18 +344,28 @@ static int read_in(void)
     if (!read_mend(s_jlba, s_jsec, s_journal, &s_journal_dirty)) return 0;
     if (!read_mend(s_slba, s_ssec, s_state, &s_state_dirty)) return 0;
 
-    /* A JOURNAL.TXT that is not FLOPOS's journal is left alone: read-only. */
+    /* A JOURNAL.TXT that is not FLOPOS's journal is left alone: read-only.
+     * One that is blank from its first byte (a save cut short leaves it so)
+     * is nobody's writing: it starts afresh. */
     {
         static const char sig[] = "FLOPOS journal";
+        static const char fresh[] = "FLOPOS journal\r\n\r\n"
+            "Everything below this line was written by the machine itself.\r\n"
+            "Words it did not know are recorded here.\r\n\r\n";
         int k;
+        if (s_journal[0] == 0) {
+            memset8(s_journal, 0, s_journal_cap);
+            memcpy8(s_journal, fresh, sizeof fresh - 1);
+            s_journal_dirty = 1;
+        }
         for (k = 0; sig[k]; k++)
             if (s_journal[k] != (u8)sig[k]) return 0;
     }
 
     journal_find_end();
 
-    s_boots = 0;
-    if (h->magic[0] == 'F' && h->magic[1] == 'L' && h->version == 1) s_boots = h->boots;
+    s_disk_boots = hdr_mark(h);
+    s_boots = s_disk_boots == ~0u ? 0 : s_disk_boots;
     return 1;
 }
 
@@ -317,11 +383,14 @@ void store_init(void)
     s_journal_cap = s_jsec * SECTOR;
     s_journal = (u8 *)halloc(s_journal_cap);
     s_state   = (u8 *)halloc(s_ssec * SECTOR);
+    s_peek    = (u8 *)halloc(SECTOR);
     if (!s_journal || !s_state) { s_journal = 0; return; }
+    s_serial  = fs_serial();
     s_set     = (Settings *)(s_state + s_ssec * SECTOR - 64);
     s_clk     = (SavedClock *)(s_state + s_ssec * SECTOR - 128);
     s_keys    = (SavedKeys *)(s_state + s_ssec * SECTOR - 192);
     s_clkset  = (ClockSet *)(s_state + s_ssec * SECTOR - 448);
+    s_prefs   = (SavedPrefs *)(s_state + s_ssec * SECTOR - 160);
 
     if (!read_in()) return;
     s_boots++;
@@ -329,29 +398,85 @@ void store_init(void)
     s_ready = 1;
 }
 
+static int s_lost;                       /* the floppy changed: look again before writing */
+const char store_changed[] = "Not the floppy FLOPOS started from, so nothing was written.";
+const char store_putback[] = "Put it back and press Enter, or Esc to leave unsaved.";
+void store_lost(void) { s_lost = 1; }
+
+/* Where the two files are on the floppy in the drive now, if it has
+ * both, in one piece and as long as the ones in memory, and it is
+ * FLOPOS's own (own_disk; any: whichever floppy, for the wire's rewrite
+ * of this very one): there they go, the whole of each, as memory has
+ * them.  0: not there, or not this session's floppy. */
+static int find_again(int any)
+{
+    u32 jl, js, sl, ss;
+    if (!fs_one_piece("JOURNAL.TXT", &jl, &js) || !fs_one_piece("STATE.BIN", &sl, &ss) ||
+        js != s_jsec || ss != s_ssec) return 0;
+    if (any == 2) { s_serial = fs_serial(); s_disk_boots = ~1u; }
+    else if (!own_disk(sl, !any)) return 0;
+    s_jlba = jl; s_slba = sl;
+    s_journal_dirty = s_state_dirty = 1;
+    return 1;
+}
+
+/* The floppy was rewritten underneath (pull.c): the journal and the
+ * settings go where the new image keeps them, as they are in memory. */
+static int s_any;                        /* store_moved: whichever floppy is in */
+
+void store_moved(void)
+{
+    s_lost = 1;
+    s_any = 2;
+    (void)store_save();
+    s_any = 0;
+}
+
 /* The two files were written from outside (an app put back a copy from a
  * tape): believe the floppy over memory.  Nothing here is marked for
  * writing, since memory and the floppy now agree. */
 void store_reload(void)
 {
-    u32 jl, js, sl, ss;
     if (!s_journal) return;
+    {   /* written onto another floppy than FLOPOS's own: not believed */
+        u32 jl, js, sl, ss;
+        if (!fs_one_piece("JOURNAL.TXT", &jl, &js) || !fs_one_piece("STATE.BIN", &sl, &ss) || !own_disk(sl, 0)) return;
+    }
     s_ready = 0;
-    if (!fs_one_piece("JOURNAL.TXT", &jl, &js) || !fs_one_piece("STATE.BIN", &sl, &ss) ||
-        js != s_jsec || ss != s_ssec) return;
-    s_jlba = jl; s_slba = sl;
-    if (!read_in()) return;
+    if (!find_again(1) || !read_in()) return;
     s_journal_dirty = 0;
     s_state_dirty = 0;
     s_ready = 1;
 }
 
+static int write_out(void);
+
+/* Another floppy put in since the last save (disk.c): this session's
+ * journal and settings go into its own JOURNAL.TXT and STATE.BIN if it is
+ * a FLOPOS floppy; on any other, nothing is written, and that is said.
+ * -1 then.  A swap seen only as the first write is refused is the same. */
 int store_save(void)
+{
+    int k;
+    if (!s_ready) return 0;
+    fs_check();
+    for (k = 0; k < 2; k++) {
+        if (s_lost ? !find_again(s_any) : !own_disk(s_slba, 1)) {
+            term_print(store_changed);
+            term_newline();
+            return -1;
+        }
+        s_lost = 0;
+        if (write_out()) return 1;
+        if (!disk_swapped()) break;
+    }
+    return 0;
+}
+
+static int write_out(void)
 {
     StateHdr *h = (StateHdr *)s_state;
     int ok = 1;
-
-    if (!s_ready) return 0;
 
     if (s_journal_dirty) {
         /* Terminate, then clear everything after so a shorter journal
@@ -375,8 +500,10 @@ int store_save(void)
         h->checksum = 0x9E3779B9u;       /* their checksum, of nothing     */
         if (!disk_write_run(s_slba, s_ssec, s_state))
             ok = 0;
-        else
+        else {
             s_state_dirty = 0;
+            s_disk_boots = s_boots;
+        }
     }
 
     return ok;

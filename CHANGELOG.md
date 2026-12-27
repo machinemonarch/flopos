@@ -6,6 +6,329 @@ without it. Each version's notes are also written next to its image, as
 
 ## Unreleased
 
+## 2.0.0 — 2026-12-27
+
+### FEATURES
+
+#### Download
+
+- **The download is a zip: image, README and licences.**
+- **The README is off the floppy: more room for files.**
+
+#### DECREASEMEHERE
+
+- **decreasemehere puts FLOPOS on the hard disk.**
+- **Two ways in: Full Delulu and Promote me.**
+- **Promote me: the system new, your files kept.**
+- **Talks like a low-budget Nollywood film.**
+- **Shows each file's name as it copies.**
+- **Full Delulu uses the whole disk, as FAT32.**
+- **Promote me works from the card, floppy in the drive.**
+- **One progress bar, from 0 to 100.**
+- **The end says it worked: floppy out, then restart.**
+- **Keys pressed while it works answer no question.**
+- **FLOPOS's own window colours.**
+- **Full Delulu refuses the disk FLOPOS runs from.**
+
+#### Inventory
+
+- **CDs: browse the disc, copy files to the floppy.**
+- **Music CDs play, track after track.**
+- **Music plays on after the inventory closes.**
+- **Sound and song files play on in the HUD.**
+- **A CD folder plays one file after another.**
+- **Linux discs show their long names.**
+- **Music in 16 bits, up to 44.1 kHz.**
+- **Music keeps seconds in hand when the machine is busy.**
+- **Every drive's room under the list, appearing when inserted.**
+- **Drive bars fade from green through yellow to red.**
+- **Shows what a file is: tags, length, size.**
+- **One device at a time: FDD, HDD or CD; Tab switches.**
+- **Shift and the arrows mark; C copies, X cuts, P pastes.**
+- **What waits to be pasted shows in orange-yellow.**
+- **Never writes over: a taken name gets (2).**
+- **M renames; Del removes, folders too, after asking.**
+- **Says what it copies, from where, to where.**
+- **An empty line ends the list: P there pastes here.**
+- **P on a folder pastes into it.**
+- **Every copy shows its per cent, to the floppy too.**
+- **A failed copy turns red, the reason under it.**
+- **Songs, sounds, documents and books open from either drive, any size.**
+- **A long name shows whole under the list.**
+- **mp3s take under a quarter of the processor, same sound.**
+- **FLAC takes far less processor time, same sound.**
+- **R refreshes the folder shown.**
+- **Esc during a copy asks before stopping it.**
+- **Opening a file during a copy asks first.**
+- **A stopped copy stops at once, the unfinished copy removed.**
+- **Details, music and status in framed sections.**
+- **Look about the inventory while a copy runs.**
+- **inventory is terminal green; H changes size units, schmucks too.**
+- **Tracker songs play in stereo, each voice in its place.**
+
+#### Shell
+
+- **wire on, wire off, wire info: the serial wire, off until asked.**
+- **pull takes a new build over the wire, in every build.**
+- **goaway is now clear: it wipes the screen.**
+- **shutup turns the music off, like quiet.**
+- **listen acid plays that rhythm.**
+- **sound, quiet, shutup and listen share one help.**
+- **Quirks: some lines turn rainbow letter by letter.**
+- **Music, rhythm, gibson, mood and quirks survive a restart.**
+- **Pick, copy, cut and paste on the command line.**
+- **Three moods that turn: FIBONACCI, TUNNEL, FRACTAL (zooms in for ever).**
+- **mood activematrixman: "A million psychedelic colors", for 2.0.**
+- **A copied pick flashes gold.**
+- **listen temple: soft choir, flute and echo.**
+- **Tab finishes words and app names.**
+- **sys says where FLOPOS started from, in words.**
+- **sys names the FM chip: OPL3.**
+- **gibson's keys sound over the music.**
+- **dsp says whether music plays in 16 bits.**
+
+#### Keyboards
+
+- **The keyboard list opens and closes on Ctrl-Shift-F2.**
+- **Each keyboard has a tiny flag.**
+- **Keyboards and help are listed A to Z.**
+- **A Japanese keyboard: romaji becomes katakana.**
+- **A Korean keyboard: letters join into syllables as you type.**
+
+#### Files
+
+- **Long names: up to 255 letters, spaces, å.**
+- **FAT32 disks: files, folders, long names, free space.**
+- **Hard disks and CF cards read in blocks of sectors.**
+- **The floppy reads both sides in one turn.**
+- **The floppy has 39 KB of room for your files.**
+
+#### Wizard
+
+- **He writes his own riddles now.**
+- **While he thinks, the dark closes in; the gate fades up.**
+- **The gate sounds even with the music off.**
+
+#### HUD
+
+- **The sound bars are hacker green.**
+- **Shows the instruction the processor is on, and its function.**
+- **'Thunking and 'Membering in green and cyan.**
+- **A music bar: pause, next, back, jump 10 s.**
+- **Volume on Ctrl-Up and Ctrl-Down, with a bar.**
+- **Ctrl-Space after a stop plays on from there.**
+- **Draws only what changed: frames twice as cheap.**
+- **After a stop the music bar stays: stopped.**
+- **The music bar knows songs' lengths too, and how far in.**
+- **Lengths read from the file; a guessed one says ~.**
+
+#### browzer
+
+- **Page Up and Page Down move the page while pictures arrive.**
+- **A page's server and its pictures' server both stay connected.**
+- **A certificate checked once is not summed again that session.**
+- **Pages show WebP pictures too.**
+- **A new floppy comes with bookmarks to people-first sites.**
+- **Every recording plays in stereo on a Sound Blaster Pro or later.**
+- **Small songs and recordings play on after browzer closes.**
+- **A file too big to open says its size and that Ctrl-S saves it.**
+- **Songs and recordings up to 7 MB play from the page.**
+- **Space ticks a tick box or picks a choice.**
+- **Saving: Enter saves into the folder shown, named as in the inventory.**
+- **A green padlock and the TLS version by the address.**
+- **c shows the certificate in a box, streams too.**
+- **c works while a page loads; m again goes back.**
+- **One connection a site: page, styles, scripts, pictures.**
+- **Coming back to a site skips the certificate work.**
+- **A picture too big to show is not fetched.**
+- **Pictures on a long page arrive several to one redraw.**
+- **Pictures of a given size need no redraw.**
+- **Tabs: Shift-T, then arrows and Enter; not loaded again.**
+- **Form boxes hold 512 KB, typed, pasted or sent.**
+- **Tab onto a box and type; Ctrl-Enter sends a text area.**
+- **Ctrl-V pastes into a form box.**
+- **Big .m4a files with the index at the end play.**
+- **Ctrl-S saves a link or page to the inventory.**
+- **A save's progress shows over a picked link.**
+- **Pages show their pictures: JPEG, PNG and GIF.**
+- **SVG pictures drawn, in their files and inline.**
+- **A second key row: reload, home, tabs, page down.**
+- **Says when it joins the network and sets the clock.**
+- **A picture that can't be shown shows its words.**
+- **The certificate box says how it still stands.**
+- **No "go there anyway" for a withdrawn certificate.**
+- **Error pages explain twice: technically, then in human.**
+- **What browzer is busy with shows in bright cyan.**
+- **A server that hangs up no longer leaves an empty page.**
+
+#### Programs
+
+- **maelcum backs up the card too: M changes disk.**
+- **maelcum takes files up to 1 MB (was 64 KB).**
+- **maelcum warns when a backup is too long for a tape side.**
+- **maelcum asks before a restore replaces files.**
+- **Names in their own colours.**
+- **One clipboard for the shell, browzer and scribe.**
+- **scribe's save name picks, copies and pastes.**
+- **Keys to press are terminal green (maelcum keeps yellow).**
+- **Program keys work on Korean, Hebrew and Cyrillic keyboards.**
+- **scribe opens .NFO files, DOS's box art and all.**
+- **scribe keeps .TXT and .NFO files byte for byte.**
+- **scribe holds 80,000 letters; longer files open read-only.**
+- **scribe 1.1 shows its version and all 256 DOS signs.**
+- **stereo plays a tone left, then right.**
+- **Schmucks: pages weigh 700, songs and sounds 500.**
+
+#### owl
+
+- **owl reads EPUB books and keeps your place.**
+- **PDFs show their real pages, zoomed and scanned too.**
+- **T turns a PDF page into text, headings and all.**
+- **Enter on a book in the inventory opens it.**
+- **O opens another book: drives, folders, books.**
+- **PDF text fills the width, margins trimmed.**
+- **Finer zoom steps, kept from page to page.**
+- **C shows the contents in a left pane.**
+- **Plain, calm wording throughout.**
+- **A PDF of any size opens, read a page at a time.**
+- **EPUBs set as books: big headings, indents, margins.**
+- **EPUB pictures shown, in colour: JPEG and PNG.**
+- **An EPUB's cover is its first page.**
+- **An EPUB of any size opens, read as wanted.**
+- **Reads .TXT and .NFO files of any size.**
+- **An .NFO's box art shows as DOS drew it.**
+- **owl 1.2 shows all 256 DOS signs: suits, arrows, Greek.**
+- **The book chooser says FDD, HDD and CD.**
+- **B bookmarks a page; Shift-B goes back to it.**
+
+#### Screen
+
+- **Only the parts of the screen that changed are sent.**
+- **The moving background takes far less of the processor.**
+- **Half blocks and mixed frames drawn whole, for DOS art.**
+
+#### Network
+
+- **clock sets your time zone; summer time Europe's or none.**
+- **The clock sets itself at the first connection.**
+- **Withdrawn certificates are refused, in every app.**
+- **The site's stapled answer counts first.**
+- **Else the authority is asked, or its list read.**
+- **Trusted authorities come from Mozilla's own files.**
+
+### BUG FIXES
+
+#### Inventory
+
+- **A power cut mid-move or mid-rename never lists it twice.**
+- **The floppy reads while music plays.**
+- **mp3s no longer drop a sliver of sound now and then.**
+- **M4A files of any length play and jump.**
+
+#### Files
+
+- **A save cut short no longer leaves the floppy read-only.**
+- **Saves while music plays are read back and checked.**
+- **A floppy swapped while running is never written blind.**
+- **Settings are saved only to the floppy you started from.**
+
+#### Programs
+
+- **"Damaged" only when a program's file really is: a failed load is read and tried again.**
+- **scribe no longer adds Markdown marks to a .TXT.**
+
+#### maelcum
+
+- **maelcum save lists the files again.**
+- **Help says what NAME means.**
+
+#### browzer
+
+- **A form box too long for browzer now says so.**
+- **j's sites for scripts are kept after a restart again.**
+- **j runs scripts on "are you human?" pages too.**
+- **j on a form's answer no longer loses it.**
+- **j says when SITES.TXT is full.**
+- **Hidden tick boxes behind labels can be ticked.**
+- **Esc stops a page reloading, redirecting or redialling itself.**
+- **One Esc stops a page whose styles or scripts never come.**
+- **Esc stops running scripts too; Esc again leaves.**
+- **Esc stops a page at once, mid-handshake too.**
+- **Stations go by the link's name, not a code.**
+- **A station that hangs up keeps its seconds in hand.**
+- **A station called again no longer plays too fast.**
+- **Songs no longer lose their last half second.**
+- **Full-range jumps in recordings no longer click.**
+- **Long hidden form values are no longer cut at 2 KB.**
+- **Multipart forms are sent as multipart.**
+- **&amp; in text areas and titles shows as &.**
+- **FLAC streams gather enough before playing.**
+- **A stream coming in too slowly says so.**
+- **A trickling station no longer keeps it busy for minutes.**
+- **Pages that redraw themselves no longer run out of room.**
+- **Scripts' requests keep their connection; speed tests measure true.**
+
+#### HUD
+
+- **Opens and closes without a stall on its first frame.**
+
+#### Screen
+
+- **The background no longer tears across the middle.**
+- **The background no longer pulses to the beat.**
+- **Screen keeps moving through disk waits, handshakes and app starts.**
+- **mood fades the new light in without stopping the screen.**
+- **Black start gone: the start does Ctrl-Shift-F5 itself, unseen.**
+- **Each picture waits for the screen's refresh before it goes.**
+- **Boot lines and their answers stay on the screen.**
+- **Saffran fills the screen from the first moment, not a box in the middle.**
+- **No coloured pixels in the corner at the start.**
+
+#### Wizard
+
+- **Long riddles show whole, on the small screen too.**
+
+#### Network
+
+- **Sites that send an old SHA-1 root along connect; SHA-1 chains are named as such.**
+
+#### Clock
+
+- **No false timer restarts throwing typed keys away.**
+
+#### Sound
+
+- **No faint 440 Hz hum after music ends.**
+- **Opus needs far less of the processor.**
+- **No pops: the card's place is read whole.**
+
+### SECURITY FIXES
+
+#### browzer
+
+- **Another site's pictures get no cookies and set none.**
+- **An mp3 can't write past the decoder's store.**
+
+#### Shell
+
+- **Nobody with a cable can read or type unless wire is on.**
+
+#### Network
+
+- **Authority certificates Mozilla withdrew are refused.**
+- **Nine authorities are no longer trusted.**
+  - Buypass Class 2 and Class 3: Buypass no longer issues website certificates.
+  - emSign Root CA - C1 and ECC Root CA - C3: their owner, eMudhra, asked for it.
+  - Certigna Root CA, QuoVadis Root CA 1 G3 and 3 G3: kept by their owners for e-mail only.
+  - HiPKI Root CA - G1 and NetLock Arany: Chrome dropped their owners for breaking the rules again and again.
+- **Four authorities are trusted only up to Mozilla's dates.** Newer certificates from them are refused.
+  - Izenpe.com, 15 April 2026: its key is from 2007, and browsers retire keys that old.
+  - Firmaprofesional, 6 August 2026: it stopped issuing website certificates that day.
+  - DigiCert Trusted Root G4, 14 September 2026: its owner is keeping it for e-mail only.
+  - emSign Root CA - G1, 16 November 2026: eight of eMudhra's keys could be guessed, and it is leaving the business.
+- **One authority is trusted only for names ending in .tr.**
+  - TUBITAK Kamu SM: it belongs to the Turkish state, and agreed to vouch for Turkish sites only.
+
 ## 1.49.0 — 2026-11-24
 
 ### FEATURES

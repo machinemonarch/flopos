@@ -6,7 +6,13 @@
  * sounds: without it, every byte sent costs an interrupt or a spin, and
  * mirroring a whole screen of text would be slower than drawing it.
  *
- * Two jobs:
+ * The wire is OFF unless the user turned it on (`wire on`, kept with the
+ * settings): nothing is sent and nothing that arrives is taken, so a
+ * stranger with a cable neither reads the session nor types into it.
+ * Until the settings are read at the start nothing is sent either: the
+ * first lines wait in a small buffer, and go out only if the wire is on.
+ *
+ * Two jobs, when it is on:
  *
  *   out   Everything FLOPOS prints to its own terminal also goes down the
  *         wire, so whoever is on the other end sees the session live.
@@ -41,13 +47,25 @@
 #define LSR_RX_READY 0x01
 #define LSR_TX_EMPTY 0x20
 
-#define RXLEN 256
+#define RXLEN 2048                       /* pull.c: a piece arrives while the last is written */
 
 static volatile u8  s_rx[RXLEN];
 static volatile u16 s_head, s_tail;
 static int s_present;
 static int s_echo = 1;                   /* mirror the terminal out        */
-static u32 s_sent, s_got;
+static u32 s_sent, s_got, s_lost;
+static volatile u32 s_esc_ms;            /* when the last Esc byte came    */
+static int s_raw;                        /* pull.c: every byte is data */
+#if defined(FLOPOS_AB) || defined(FLOPOS_TEST)
+static int s_wire = 1;                   /* test builds: on from the first line */
+#else
+static int s_wire = -1;                  /* 1 on, 0 off, -1 not yet known (the settings not read) */
+#endif
+static u8  s_early[1536];                /* what was said before that */
+static u16 s_early_n;
+volatile int g_wire_look;                /* Ctrl-\\ from the far end: send it the screen's text */
+void serial_raw(int on) { s_raw = on; }
+u32 serial_lost(void) { return s_lost; }
 
 static u8 rd(int reg) { return inb((u16)(COM1 + reg)); }
 static void wr(int reg, u8 v) { outb((u16)(COM1 + reg), v); }
@@ -56,7 +74,6 @@ int serial_present(void) { return s_present; }
 u32 serial_sent(void)    { return s_sent; }
 u32 serial_received(void){ return s_got; }
 int serial_echo(void)    { return s_echo; }
-void serial_set_echo(int on) { s_echo = on; }
 
 /* ---- bring the port up ------------------------------------------------ */
 void serial_init(void)
@@ -81,7 +98,7 @@ void serial_init(void)
     wr(REG_DLL, 0x01);                   /* 115200 = 1843200 / 16 / 1      */
     wr(REG_DLM, 0x00);
     wr(REG_LCR, 0x03);                   /* 8 bits, no parity, 1 stop      */
-    wr(REG_FCR, 0xC7);                   /* FIFOs on, cleared, trigger 14  */
+    wr(REG_FCR, 0x47);                   /* FIFOs on, cleared, trigger 4: 12 bytes, 1 ms, of slack (pull.c) */
     wr(REG_MCR, 0x0B);                   /* DTR, RTS, and OUT2 -- without
                                           * OUT2 the IRQ never reaches the
                                           * interrupt controller at all    */
@@ -111,6 +128,11 @@ void serial_putc(int c)
         return;
     }
 
+    if (s_wire <= 0) {                   /* off: nothing; not yet known: kept back */
+        if (s_wire < 0 && s_early_n < sizeof s_early) s_early[s_early_n++] = (u8)c;
+        return;
+    }
+
     /* A dead or unplugged line must never hang the machine, so the wait
      * for room in the FIFO is bounded. */
     while (!(rd(REG_LSR) & LSR_TX_EMPTY))
@@ -125,6 +147,27 @@ void serial_putc(int c)
     wr(REG_DATA, (u8)c);
     s_sent++;
 }
+
+/* The wire on or off (`wire on`, `wire off`, and the settings at the
+ * start).  Off: no interrupt from the port, whatever had arrived is
+ * forgotten, nothing goes out.  On: the first lines, kept back, go out. */
+void serial_wire(int on)
+{
+    u16 i, n = s_early_n;
+    if (!s_present) { s_wire = 0; return; }
+    s_early_n = 0;
+    if (on) {
+        int was = s_wire;
+        s_wire = 1;
+        if (was < 0) for (i = 0; i < n; i++) serial_putc(s_early[i]);
+        wr(REG_IER, 0x01);
+        return;
+    }
+    s_wire = 0;
+    wr(REG_IER, 0x00);
+    s_head = s_tail = 0;
+}
+int serial_wire_on(void) { return s_wire == 1; }
 
 void serial_print(const char *s)
 {
@@ -149,10 +192,30 @@ void serial_irq(void)
 
     while ((rd(REG_LSR) & LSR_RX_READY) && ++guard < 64) {
         u8 c = rd(REG_DATA);
+        if (!s_wire) continue;           /* off: read off the port, and dropped */
+#if defined(FLOPOS_AB) || defined(FLOPOS_TEST)
+        if (c == 0x1C && !s_raw) { g_wire_look = 1; s_got++; continue; }
+        if (c == 0x1D && !s_raw) {       /* Ctrl-]: the HUD up or down, as ctrl-shift-f10 (kbd.c) */
+            extern volatile int g_hud_toggle;
+            g_hud_toggle = 1; s_got++; continue;
+        }
+#endif
         u16 nxt = (u16)((s_head + 1) % RXLEN);
-        if (nxt != s_tail) { s_rx[s_head] = c; s_head = nxt; }
+        if (nxt != s_tail) { s_rx[s_head] = c; s_head = nxt; } else s_lost++;
+        if (c == 27) s_esc_ms = ms_now();
         s_got++;
     }
+}
+
+/* An Esc waits to be read, next in line (conn.c stops what an app waits
+ * for): alone, as ui.c tells it from the start of an arrow key's
+ * sequence -- nothing after it for 40 ms, or something that is not one. */
+int serial_esc(void)
+{
+    u16 t = s_tail, nx = (u16)((t + 1) % RXLEN);
+    if (t == s_head || s_rx[t] != 27) return 0;
+    if (nx == s_head) return ms_now() - s_esc_ms >= 40;
+    return s_rx[nx] != '[' && s_rx[nx] != 'O';
 }
 
 int serial_getc(void)

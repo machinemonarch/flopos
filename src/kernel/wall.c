@@ -46,13 +46,15 @@ extern u8 gdt[];
 #define CORNER       (APP_END - 0x1000)      /* the last page: the table, the stubs, strings */
 #define C_API        (CORNER + 0x000)
 #define C_STUBS      (CORNER + 0x200)
-#define C_EXIT       (CORNER + 0x500)
-#define C_UPRET      (CORNER + 0x510)
+#define C_EXIT       (CORNER + 0x520)        /* the stubs, 8 bytes each, stop here */
+#define C_UPRET      (CORNER + 0x530)
 #define C_STRINGS    (CORNER + 0x540)        /* 3 of 128 bytes                */
-#define C_ARGV       (CORNER + 0x700)
-#define C_SCRATCH    (CORNER + 0x900)        /* 512 bytes                     */
+#define C_ARGV       (CORNER + 0x700)        /* 16 pointers; the words below CORNER (ARGS) */
+#define C_SCRATCH    (CORNER + 0x900)        /* to the page's end: an inventory item fits */
+#define ARGS         0x800
 #define ASK_EXIT     250
 #define NCALLS       ((sizeof(Api) - 4) / 4)
+_Static_assert(0x200 + 8 * NCALLS <= 0x520, "the stubs run into C_EXIT: move it up");
 
 static u32 s_pd[1024] __attribute__((aligned(4096)));
 static u32 s_apt[1024] __attribute__((aligned(4096)));   /* the app's first 4 MB, in 4 KB pages */
@@ -100,6 +102,16 @@ void wall_map(u32 addr, u32 len)
     if (!s_on || !len) return;
     for (i = addr >> 22; i <= (addr + len - 1) >> 22 && i < 1024; i++)
         if (!(s_pd[i] & 1)) s_pd[i] = (i << 22) | 0x83;
+    __asm__ __volatile__("movl %%cr3, %%eax; movl %%eax, %%cr3" ::: "eax", "memory");
+}
+
+/* The same for a chip's registers in memory: never cached (PCD, PWT). */
+void wall_map_io(u32 addr, u32 len)
+{
+    u32 i;
+    if (!s_on || !len) return;
+    for (i = addr >> 22; i <= (addr + len - 1) >> 22 && i < 1024; i++)
+        if (!(s_pd[i] & 1)) s_pd[i] = (i << 22) | 0x9B;
     __asm__ __volatile__("movl %%cr3, %%eax; movl %%eax, %%cr3" ::: "eax", "memory");
 }
 
@@ -178,6 +190,7 @@ void wall_fault(Regs *r, const char *what)
     /* An overrun stack caught by its canary (crt.c, room.c) stops with
      * this word in eax, so it can be told apart from any other stumble. */
     if (r->vector == 6 && r->eax == STACK_SMASHED) what = "its stack was overrun, and it was stopped before that could be used";
+    if (player_current()) { player_fault(r, what); return; }
     if (room_current()) { room_fault(r, what); return; }
     __asm__ __volatile__("movl %%cr2, %0" : "=r"(cr2));
     serial_printf("[wall] app fault: %s at %x, reaching for %x, err %x\n", what, r->eip, cr2, r->err);
@@ -199,9 +212,10 @@ u32 wall_call(u32 fn, u32 a0, u32 a1, u32 a2)
     u32 keep_esp0 = s_tss.esp0, keep_usp = s_user_esp, keep_up = s_up_kesp;
     u32 flags;
     u32 *st;
-    int room;
+    int room, box;
 
     if (!s_running) return 0;
+    box = player_leave();                /* the music player's turn, set aside meanwhile */
     room = room_leave();                 /* the app's memory is the app's again while it runs */
     usp -= 16;
     if (!in_app(usp - 4096, 4096 + 16) || !in_app(fn, 1)) wall_kill("it named a routine outside its own memory");
@@ -211,6 +225,7 @@ u32 wall_call(u32 fn, u32 a0, u32 a1, u32 a2)
     r = wall_go(fn, usp, &s_up_kesp, &s_tss.esp0);
     s_tss.esp0 = keep_esp0; s_user_esp = keep_usp; s_up_kesp = keep_up;
     room_back(room);
+    player_back(box);
     if (flags & 0x200) sti(); else cli();
     return r;
 }
@@ -230,6 +245,7 @@ u32 g_wall_asks;                         /* requests from apps, counted (test bu
 
 int wall_trap(Regs *r)
 {
+    if (player_current()) return player_trap(r);   /* nor the music player's */
     if (room_current()) return room_trap(r);   /* the room's doors are not the app's */
     s_user_esp = r->useresp;
     if (r->vector == 0x80) {
@@ -256,7 +272,7 @@ int wall_run(u32 entry, int argc, char **argv)
 {
     u32 *api = (u32 *)C_API, *st, *av = (u32 *)C_ARGV;
     u8 *stub = (u8 *)C_STUBS, *p;
-    char *text = (char *)(C_ARGV + 64);
+    char *text = (char *)(CORNER - ARGS);    /* the words at the stack's top: a whole path fits */
     u32 i, usp;
     int a, k;
 
@@ -277,12 +293,12 @@ int wall_run(u32 entry, int argc, char **argv)
     if (argc > 15) argc = 15;
     for (a = 0; a < argc; a++) {
         av[a] = (u32)text;
-        for (k = 0; argv[a][k] && (u32)text < C_SCRATCH - 2; k++) *text++ = argv[a][k];
+        for (k = 0; argv[a][k] && (u32)text < CORNER - 2; k++) *text++ = argv[a][k];
         *text++ = 0;
     }
     av[argc] = 0;
 
-    usp = CORNER - 16;
+    usp = CORNER - ARGS - 16;
     st = (u32 *)usp;
     st[0] = C_EXIT; st[1] = C_API; st[2] = (u32)argc; st[3] = C_ARGV;
 

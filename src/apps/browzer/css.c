@@ -125,14 +125,16 @@ static const struct { const char *n; u32 rgb; } s_names[] = {
 /* A colour, as one of FLOPOS's: red, gold, green or the accent; 0 for
  * the greys, near-blacks and near-whites, which stay plain text so they
  * read on a dark screen. */
-static s16 colour(const char *v, u32 n)
+/* A colour as 0xRRGGBB (#rgb, #rrggbb, rgb(), a name above), or -1;
+ * SVG pictures (svg.c) read theirs here too. */
+s32 css_rgb(const char *v, u32 n)
 {
-    s32 r = -1, g = 0, b = 0, mx, mn, l, s, h;
+    s32 r = -1, g = 0, b = 0;
     u32 i;
     if (n && v[0] == '#') {
         if (n == 4 || n == 5) { r = hexd(v[1]) * 17; g = hexd(v[2]) * 17; b = hexd(v[3]) * 17; }
         else if (n == 7 || n == 9) { r = hexd(v[1]) * 16 + hexd(v[2]); g = hexd(v[3]) * 16 + hexd(v[4]); b = hexd(v[5]) * 16 + hexd(v[6]); }
-        if (r < 0 || g < 0 || b < 0) return 0;
+        if (r < 0 || g < 0 || b < 0) return -1;
     } else if (n > 4 && low(v[0]) == 'r' && low(v[1]) == 'g' && low(v[2]) == 'b') {
         s32 c[3] = { 0, 0, 0 }, k = 0;
         for (i = 3; i < n && v[i] != '('; i++) { }
@@ -146,9 +148,16 @@ static s16 colour(const char *v, u32 n)
         }
         r = c[0]; g = c[1]; b = c[2];
     } else {
-        for (i = 0; s_names[i].n; i++) if (word(v, n, s_names[i].n)) { r = (s32)(s_names[i].rgb >> 16); g = (s32)((s_names[i].rgb >> 8) & 255); b = (s32)(s_names[i].rgb & 255); break; }
-        if (r < 0) return 0;
+        for (i = 0; s_names[i].n; i++) if (word(v, n, s_names[i].n)) return (s32)s_names[i].rgb;
+        return -1;
     }
+    return r << 16 | g << 8 | b;
+}
+
+static s16 colour(const char *v, u32 n)
+{
+    s32 c = css_rgb(v, n), r = c >> 16, g = c >> 8 & 255, b = c & 255, mx, mn, l, s, h;
+    if (c < 0) return 0;
     mx = r > g ? (r > b ? r : b) : (g > b ? g : b);
     mn = r < g ? (r < b ? r : b) : (g < b ? g : b);
     l = (mx + mn) / 2;
@@ -456,6 +465,22 @@ static const char *s_blocks[] = { "p", "div", "ul", "ol", "table", "section", "a
     "body", "html", "legend", "caption", "noscript", 0 };
 static int is_block(const char *t) { int i; for (i = 0; s_blocks[i]; i++) if (eq(t, s_blocks[i])) return 1; return 0; }
 
+/* A tick box or choice its page hides, with a label to click instead (a
+ * picture to pick, say): the label is all a mouse needs, but a key needs
+ * the box, so it is drawn after all. */
+static int label_face(u32 n, const char *t)
+{
+    const char *ty, *id, *f;
+    u32 p;
+    if (!eq(t, "input") || !(ty = dom_attr(n, "type")) || (!eq(ty, "checkbox") && !eq(ty, "radio"))) return 0;
+    for (p = g_node[n].parent; p; p = g_node[p].parent)
+        if (g_node[p].type == N_ELEM && eq(dom_tag(p), "label")) return 1;
+    if (!(id = dom_attr(n, "id")) || !*id) return 0;
+    for (p = 1; p < g_nodes; p++)
+        if (g_node[p].type == N_ELEM && eq(dom_tag(p), "label") && (f = dom_attr(p, "for")) && eq(f, id)) return 1;
+    return 0;
+}
+
 static void compute(u32 n, const Node *parent, int depth)
 {
     Node *x = &g_node[n];
@@ -535,10 +560,10 @@ static void compute(u32 n, const Node *parent, int depth)
         if (r >= 3) x->flags |= NF_GAPR;
     }
     /* what is never drawn */
-    if (x->disp == D_NONE || (s_best[P_VISIBILITY] && s_val[P_VISIBILITY]) || (s_best[P_OPACITY] && s_val[P_OPACITY]) ||
-        (s_best[P_POSITION] && s_val[P_POSITION] == 1) ||
-        (s_best[P_POSITION] && s_val[P_POSITION] == 2 && ((s_best[P_TINY] && s_val[P_TINY]) || (s_best[P_CLIP] && s_val[P_CLIP]))) ||
-        dom_attr(n, "hidden") || (eq(t, "dialog") && !dom_attr(n, "open")))
+    if ((x->disp == D_NONE || (s_best[P_VISIBILITY] && s_val[P_VISIBILITY]) || (s_best[P_OPACITY] && s_val[P_OPACITY]) ||
+         (s_best[P_POSITION] && s_val[P_POSITION] == 1) ||
+         (s_best[P_POSITION] && s_val[P_POSITION] == 2 && ((s_best[P_TINY] && s_val[P_TINY]) || (s_best[P_CLIP] && s_val[P_CLIP]))) ||
+         dom_attr(n, "hidden") || (eq(t, "dialog") && !dom_attr(n, "open"))) && !label_face(n, t))
         x->flags |= NF_HIDDEN;
     for (c = x->first; c; c = g_node[c].next) compute(c, x, depth + 1);
 }

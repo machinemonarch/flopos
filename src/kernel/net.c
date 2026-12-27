@@ -103,15 +103,6 @@ int net_link(void)
     return r;
 }
 
-void net_down(void)
-{
-    s_busy++;
-    if (s_nic) s_nic->stop();
-    s_nic = 0;
-    s_qin = s_qout = 0;
-    s_busy--;
-}
-
 int          net_ready(void) { return s_nic != 0; }
 const char  *net_name(void)  { return s_nic ? s_nic->name : "none"; }
 const char  *net_why(void)   { return s_why; }

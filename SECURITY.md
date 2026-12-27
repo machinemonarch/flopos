@@ -3,19 +3,22 @@
 ## First, what FLOPOS is
 
 FLOPOS is not meant to be an everyday operating system. It is an art
-project: a test of what an AI can build, of what a 1996 Toshiba laptop can
-still do, and of its author's creativity. It is a cyber-psychedelic
-sandbox, a playground for ideas on how to bridge the old with the new.
+project: a test of what an AI can build and of what a 1996 Toshiba laptop
+can still do. It is a cyber-psychedelic
+sandbox, a playground for ideas on how to bridge old hardware with the
+modern technology.
 
-Security is taken seriously in it, but it is not what the project is
-about. FLOPOS comes with no guarantee that it is fit for any purpose, and
-that goes for its security too. Don't trust it with anything that
-matters. Having said that:
+FLOPOS is serious where it talks to the world: its network code and file
+readers are fuzz-tested, and its TLS uses post-quantum key exchange. It is
+carefree at home: there is no login and no accounts, and whoever sits at
+the keyboard is in charge. That is on purpose. It comes with no
+guarantee, so don't trust it with anything that matters.
 
 ## Reporting a problem
 
-Either write to **hello@machinemonarch.com** with a subject that starts
-with **FLOPOS**, or open a pull request with the suggested fix.
+Report it privately: on this repository's Security tab, press **Report a
+vulnerability**. A fix is welcome as a pull request once it is safe to
+show.
 
 Please say:
 
@@ -29,26 +32,22 @@ and an AI, with no bounty and no promise of how quickly an answer comes.
 
 ## Which versions
 
-Only the newest release is fixed. Older images are kept in `releases/` as
-a record, not as something to run.
+Only the newest release is fixed.
 
 ## What is protected, and what is not
 
 - **The network.** Secure pages use TLS 1.3 with post-quantum key
   exchange, or TLS 1.2 for older sites, limited to the ciphers Chrome
-  still offers. Every site must prove who it is. How
-  private it is for the user[^1], and how it is built[^2].
+  still offers. Every site must prove who it is[^1].
 - **Programs.** Each app runs behind a wall: it can touch only its own
-  memory and must ask the system for everything else[^3].
-- **Tapes.** maelcum can encrypt and read back a backup with a passphrase[^4].
-- **Not the floppy.** Your files are plain FAT12 files that any computer
-  can read. That is on purpose: whoever holds the floppy holds your
-  files.
+  memory and must ask the system for everything else[^2].
+- **Scripts.** A page's scripts run only on sites you allow, in an
+  isolated JavaScript engine room.
+- **Tapes.** maelcum can encrypt and read back a backup with a passphrase[^3].
+- **Not the floppy or the card.** Your files are plain FAT files that any
+  computer can read. That is on purpose: whoever holds the disk holds
+  your files.
 
-Weak spots that are known and not yet fixed are listed in the roadmap[^5].
-
-[^1]: [The network: how private it is](docs/user-guide/network.md#how-private-it-is)
-[^2]: [Security](docs/design/security.md)
-[^3]: [Making apps: the wall](docs/development/making-apps.md#the-wall)
-[^4]: [maelcum: encryption](docs/user-guide/maelcum.md#encryption)
-[^5]: [Roadmap: security, waiting for a decision](docs/project/roadmap.md#security-waiting-for-a-decision)
+[^1]: [Protections: TLS/SSL](docs/design/protections.md#tlsssl-in-transit)
+[^2]: [Protections: the wall](docs/design/protections.md#the-wall-memory-protection)
+[^3]: [maelcum: encryption](docs/user-guide/maelcum.md#encryption)

@@ -165,7 +165,6 @@ static const Phrase s_phrases[] = {
     RUN("whatdoyousee",     "look"),
     RUN("whatmachineisthis", "sys"),
     RUN("whatareyourunningon", "sys"),
-    RUN("shutup",           "quiet"),
     RUN("bequiet",          "quiet"),
     RUN("saysomething",     "whoami"),
     RUN("goodbye",          "bye"),

@@ -28,6 +28,15 @@
         .section .boot, "ax"
         .globl  _start
 
+/* Working variables, past the end of the sector (nothing loads there),
+ * and the drive in the boot info block, where the kernel looks for it. */
+boot_drive      = 0x502                 /* byte                          */
+chs_cyl         = 0x7E00
+chs_head        = 0x7E01
+chs_sect        = 0x7E02
+chunk           = 0x7E03
+retries         = 0x7E04
+
 _start:
         jmp     after_bpb
         nop
@@ -70,16 +79,44 @@ after_bpb:
         testb   $0x80, %dl
         jz      1f
         movb    $0x00, %dl
-1:      movb    %dl, boot_drive
+1:      movb    %dl, boot_drive         /* the kernel's, at 0x502 too      */
 
         /* Mode 13h: 320x200, 256 colours, linear framebuffer at A000:0000.
          * Doing this before the load means the stripes below are visible. */
         movw    $0x0013, %ax
         int     $0x10
-
-        /* Tell the kernel which drive we came from (boot info block @ 0x500) */
-        movb    boot_drive, %al
-        movb    %al, 0x502
+        /* On the 430CDT's C&T 65550 the panel is 800x600 and 13h comes out
+         * 640x400 in the middle of it.  The chip can stretch it to the
+         * edges (data sheet rev. 1.5, 15-30 to 15-35): FR4D (how often a
+         * line is repeated) and FR48 bit 2 (repeat lines) first, then FR40
+         * bit 5 (stretch across) -- the values the kernel's panel.c sets,
+         * so nothing moves when it takes over.  (Its FR41 bit 2 is for
+         * 1024-column modes and changes nothing here.)  The chip is asked who it is first, read only: XR02 says
+         * E4h on a 65550 alone, and any other card is left as it was.
+         * What each register held goes to 0x50D, after an E4h at 0x50C,
+         * for the kernel's `wide` to put back. */
+        movw    $0x3D6, %dx             /* XR index; XR02: device ID low   */
+        movb    $0x02, %al
+        outb    %al, %dx
+        incw    %dx
+        inb     %dx, %al
+        cmpb    $0xE4, %al
+        jne     2f
+        pushw   %ds                     /* 0                               */
+        popw    %es
+        movw    $0x50C, %di
+        stosb
+        movb    $0xD0, %dl              /* FR index at 3D0, data 3D1       */
+        movw    $fr_wide, %si
+        movw    $3, %cx
+1:      outsb                           /* the register                    */
+        incw    %dx
+        inb     %dx, %al                /* what it held, kept              */
+        stosb
+        outsb                           /* what it holds now               */
+        decw    %dx
+        loop    1b
+2:
 
         call    load                    /* Saffran, painted on as he comes  */
 
@@ -87,7 +124,6 @@ after_bpb:
         movw    %ax, lba
         movw    kernel_sectors, %ax
         movw    %ax, sectors_left
-        movw    %ax, total
         movw    $0x1000, dest_seg
         call    load
 
@@ -134,14 +170,11 @@ load:
         jbe     1f
         movw    sectors_left, %ax
 1:
-        movw    dest_seg, %cx           /* paragraphs into the 64K page   */
-        andw    $0x0FFF, %cx
-        negw    %cx
-        andw    $0x0FFF, %cx            /* paragraphs still to go         */
-        jnz     2f
-        movw    $0x1000, %cx            /* exactly on a boundary: a full
-                                         * page is available              */
-2:      shrw    $5, %cx                 /* 32 paragraphs to a sector      */
+        movw    dest_seg, %cx           /* paragraphs still to go in the  */
+        notw    %cx                     /* 64K page: 1000h less how far   */
+        andw    $0x0FFF, %cx            /* into it, (-1-seg & FFF) + 1,   */
+        incw    %cx                     /* a full page on a boundary      */
+        shrw    $5, %cx                 /* 32 paragraphs to a sector      */
         cmpw    %cx, %ax
         jbe     3f
         movw    %cx, %ax
@@ -194,7 +227,7 @@ progress:
         pushw   $0xA000
         popw    %es
         movw    dest_seg, %cx
-        subw    $0x8000, %cx            /* paragraphs of Saffran so far    */
+        subb    $0x80, %ch              /* paragraphs of Saffran so far    */
         jb      bar                     /* below 8000: it is the kernel    */
 
         pushw   $0x8000
@@ -211,17 +244,16 @@ progress:
         shlw    $4, %cx                 /* bytes of him loaded so far      */
         subw    $768, %cx
         jbe     shown                   /* nothing past the palette yet    */
-        cmpw    $64000, %cx
-        jbe     1f
-        movw    $64000, %cx
-1:      xorw    %di, %di
+        xorw    %di, %di                /* (the last sector's spare 256
+                                         * bytes land past the 64,000 on
+                                         * screen, out of sight)           */
         rep     movsb
         jmp     shown
 
 bar:    movw    sectors_left, %ax       /* width = 160 - left * 160 / total */
         movw    $160, %cx
         mulw    %cx
-        divw    total
+        divw    kernel_sectors          /* the total, never counted down   */
         subw    %ax, %cx
         movb    $254, %al
         movw    $198 * 320, %di
@@ -244,7 +276,7 @@ disk_error:
         testb   %al, %al
         jz      2f
         movb    $0x0E, %ah
-        movw    $0x0007, %bx
+        xorw    %bx, %bx
         int     $0x10
         jmp     1b
 2:      xorw    %ax, %ax                /* wait for a key, then reboot   */
@@ -255,14 +287,8 @@ err_msg:
         .asciz  "FLOPOS: the floppy would not read. Any key reboots.\r\n"
 
 /* ---- variables -------------------------------------------------------- */
-boot_drive:     .byte   0
-chs_cyl:        .byte   0
-chs_head:       .byte   0
-chs_sect:       .byte   0
-chunk:          .byte   0
-retries:        .byte   0
+fr_wide:        .byte   0x4D, 0x40, 0x48, 0x1F, 0x40, 0x3F
 dest_seg:       .word   0x8000          /* Saffran first                 */
-total:          .word   1
 
         /* mkimage.py finds these four by their magic placeholder values.
          * lba and sectors_left start out as SAFFRAN.PIX's, and are set to

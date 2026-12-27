@@ -1,7 +1,7 @@
 #!/usr/bin/env python3
 """voice.py DIR [N] -- write the wizard's own lines.
 
-Six flavours, every line written for FLOPOS: none is taken from a book, a
+Seven flavours, every line written for FLOPOS: none is taken from a book, a
 film or a show.  Each flavour is a small grammar (sentences with slots, and
 lists of what may fill them) from which N different lines are drawn into
 DIR/<flavour>.lines.  '@' stands for the word the person typed; FLOPOS puts
@@ -225,7 +225,37 @@ G["rules"] = """You attempt @. Roll for {skill}. You rolled {roll}. Nothing happ
 |You feel {adj}. That is the only effect of @.
 """.replace("\n", "")
 
-FLAVOURS = ["wizard", "bright", "neighbour", "wire", "merry", "rules"]
+# ---- riddles: for the lock screen, each line marked with a "?" first --------
+# FLOPOS starts him on the "?" when it wants a riddle and leaves it unsaid.
+G["rv"] = """hums|whispers|sleeps|waits|hides|sings|glows|grumbles|ticks|wanders
+|listens|blinks|rattles|dreams|shivers|giggles|wobbles|sighs|counts|melts""".replace("\n", "")
+G["rvb"] = """hum|whisper|sleep|wait|hide|sing|glow|grumble|tick|wander
+|listen|blink|rattle|dream|shiver|giggle|wobble|sigh|count|melt""".replace("\n", "")
+G["part"] = """a lid|a handle|a tail|no feet|one eye|a spout|three buttons|a key|no voice
+|a long shadow|a cold nose|a crooked hat|a secret|a pocket|a tiny door|two faces
+|a hundred teeth|no shadow|a silver tongue|a paper heart""".replace("\n", "")
+G["when"] = """on Tuesdays|at midnight|in the rain|after tea|when nobody looks|in the dark
+|before breakfast|under the full moon|when the kettle boils|in winter|on the stroke of noon
+|while you sleep|once a year|every other Thursday""".replace("\n", "")
+G["riddle"] = """? What {rv} in {place} but never {rv}?
+|? I have {part} and {part}, and I {rvb} {when}. What am I?
+|? What has {part} but cannot {rvb}?
+|? Who would dream a {thing}, if not a {adj} {thing}?
+|? What is {adj} {when} and {adj} {when}?
+|? I live in {place} with {num} {things}. I {rvb} {when}. Who am I?
+|? What does the {beast} keep in {place}, and why does it {rvb}?
+|? Name the {thing} that {rv} {when} and is {adj} the rest of the week.
+|? What walks on {num} {things} {when}, and {rv} the rest of the time?
+|? If a {beast} {rv} in {place}, who answers?
+|? Where does a {adj} {thing} go {when}?
+|? Which is heavier: {num} {things}, or a {adj} {beast} that {rv}?
+|? What starts as a {thing}, ends as a {thing}, and {rv} in between?
+|? I am {adj} and I have {part}. The {beast} fears me {when}. What am I?
+|? What {rv} {when}, has {part}, and is never seen in {place}?
+|? Answer me this: why does the {thing} in {place} {rvb} {when}?
+""".replace("\n", "")
+
+FLAVOURS = ["wizard", "bright", "neighbour", "wire", "merry", "rules", "riddle"]
 
 
 def fill(rule, rng, pick=None):

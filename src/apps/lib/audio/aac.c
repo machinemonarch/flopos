@@ -27,7 +27,8 @@
  *
  * Mono, by adding a pair's two spectra before the transform when both
  * use the same windows (it is linear), so there is one transform, not
- * two.  At 32 kHz and up it works at half rate, as mp3.c and vorbis.c
+ * two.  In stereo each side has its own, and a single channel goes to
+ * both.  At 32 kHz and up it works at half rate, as mp3.c and vorbis.c
  * do: half the spectrum, half-size transforms.  Written from ISO/IEC
  * 13818-7 and 14496-3; the codebooks are in aactab.h.
  *
@@ -193,10 +194,14 @@ static struct {
     const unsigned char *swb_s;
     int nswb_l, nswb_s;
     int prev_shape[MAXCH];
-    float ov[1024];                      /* the second half of the last block */
-    float acc[2048];                     /* this block, every channel added  */
-    int nch;                             /* channels added into acc          */
-    s16 out[4 * 1024];
+    float ov[2][1024];                   /* the second half of the last block: each side */
+    /* This block, every channel added; in stereo the left in acc[0], the
+     * right in acc[1], and single channels (for both) in acc[2]. */
+    float acc[3][2048];
+    int nch;                             /* channels added                   */
+    int nl, nr, nc;                      /* in stereo: into each of acc[0..2] */
+    int two;                             /* stereo: left and right by turns  */
+    s16 out[8 * 1024];
     int out_n, out_at;
     int synced;
     u32 rng;
@@ -532,7 +537,7 @@ static void tns(const Ics *s, float *x)
  * One channel's spectrum (or a pair's, added) into C.acc, windowed: the
  * left half of the window follows the last block's shape, the right half
  * this one's.  At half rate everything is half the size. */
-static void synth(const float *x, int ws, int shape, int prev)
+static void synth(const float *x, int ws, int shape, int prev, float *acc)
 {
     static float buf[2048];
     int N = C.half ? 1024 : 2048, H = N / 2, Ns = N / 8, Hs = Ns / 2, edge = (H - Hs) / 2, i, w;
@@ -553,13 +558,13 @@ static void synth(const float *x, int ws, int shape, int prev)
             else wr = rw[H - 1 - i];
             buf[H + i] *= wr * sc;
         }
-        for (i = 0; i < N; i++) C.acc[i] += buf[i];
+        for (i = 0; i < N; i++) acc[i] += buf[i];
         return;
     }
     sc = 1.0f / 128.0f;                  /* 2/N, N = 256                     */
     for (w = 0; w < 8; w++) {
         const float *ls = s_win_s[w ? shape : prev], *rs = s_win_s[shape];
-        float *dst = C.acc + edge + w * Hs;
+        float *dst = acc + edge + w * Hs;
         imdct(x + w * 128, buf, Ns);
         for (i = 0; i < Hs; i++) {
             dst[i]      += buf[i] * ls[i] * sc;
@@ -577,10 +582,11 @@ static int element_single(void)
     dequantise(&s_ics[0], s_q[0], s_spec[0]);
     tns(&s_ics[0], s_spec[0]);
     if (ch < MAXCH) {
-        synth(s_spec[0], s_ics[0].ws, s_ics[0].shape, C.prev_shape[ch]);
+        synth(s_spec[0], s_ics[0].ws, s_ics[0].shape, C.prev_shape[ch], C.acc[C.two ? 2 : 0]);
         C.prev_shape[ch] = s_ics[0].shape;
     }
     C.nch++;
+    C.nc++;
     return 1;
 }
 
@@ -606,17 +612,21 @@ static int element_pair(void)
     tns(&s_ics[0], s_spec[0]);
     tns(&s_ics[1], s_spec[1]);
     if (ch + 1 >= MAXCH) { C.nch += 2; return 1; }
-    if (common && C.prev_shape[ch] == C.prev_shape[ch + 1]) {
+    if (C.two) {                         /* each side its own */
+        synth(s_spec[0], s_ics[0].ws, s_ics[0].shape, C.prev_shape[ch], C.acc[0]);
+        synth(s_spec[1], s_ics[1].ws, s_ics[1].shape, C.prev_shape[ch + 1], C.acc[1]);
+        C.nl++; C.nr++;
+    } else if (common && C.prev_shape[ch] == C.prev_shape[ch + 1]) {
         /* The same windows: add the spectra, one transform. */
         int i, n = C.nlong;
         if (s_ics[0].ws == EIGHT_SHORT)
             for (i = 0; i < 1024; i++) s_spec[0][i] += s_spec[1][i];
         else
             for (i = 0; i < n; i++) s_spec[0][i] += s_spec[1][i];
-        synth(s_spec[0], s_ics[0].ws, s_ics[0].shape, C.prev_shape[ch]);
+        synth(s_spec[0], s_ics[0].ws, s_ics[0].shape, C.prev_shape[ch], C.acc[0]);
     } else {
-        synth(s_spec[0], s_ics[0].ws, s_ics[0].shape, C.prev_shape[ch]);
-        synth(s_spec[1], s_ics[1].ws, s_ics[1].shape, C.prev_shape[ch + 1]);
+        synth(s_spec[0], s_ics[0].ws, s_ics[0].shape, C.prev_shape[ch], C.acc[0]);
+        synth(s_spec[1], s_ics[1].ws, s_ics[1].shape, C.prev_shape[ch + 1], C.acc[0]);
     }
     C.prev_shape[ch] = s_ics[0].shape;
     C.prev_shape[ch + 1] = s_ics[1].shape;
@@ -675,8 +685,8 @@ static int element_program(void)
 static int raw_block(void)
 {
     int i;
-    C.nch = 0;
-    for (i = 0; i < 2048; i++) C.acc[i] = 0;
+    C.nch = C.nl = C.nr = C.nc = 0;
+    for (i = 0; i < 2048; i++) C.acc[0][i] = C.acc[1][i] = C.acc[2][i] = 0;
     for (;;) {
         int id = (int)gb(3), ok;
         if (s_over) return 0;
@@ -694,16 +704,32 @@ static int raw_block(void)
     }
 }
 
-/* The block's samples: the last block's tail, plus this one's head. */
+/* The block's samples: the last block's tail, plus this one's head (in
+ * stereo, each side's, by turns: what was single on both). */
 static void emit(void)
 {
-    int H = C.half ? 512 : 1024, i;
-    float g = 32767.0f / 32768.0f * AUDIO_HEADROOM / (float)(C.nch ? C.nch : 1);
-    for (i = 0; i < H; i++) {
-        int o = dsp_round(C.ov[i] + C.acc[i] * g);
-        C.ov[i] = C.acc[H + i] * g;
-        C.out[C.out_n++] = (s16)(o > 32767 ? 32767 : o < -32768 ? -32768 : o);
+    int H = C.half ? 512 : 1024, i, k;
+    float base = 32767.0f / 32768.0f * AUDIO_HEADROOM;
+    if (!C.two) {
+        float g = base / (float)(C.nch ? C.nch : 1);
+        for (i = 0; i < H; i++) {
+            int o = dsp_round(C.ov[0][i] + C.acc[0][i] * g);
+            C.ov[0][i] = C.acc[0][H + i] * g;
+            C.out[C.out_n++] = (s16)(o > 32767 ? 32767 : o < -32768 ? -32768 : o);
+        }
+        return;
     }
+    for (k = 0; k < 2; k++) {
+        int nk = (k ? C.nr : C.nl) + C.nc;
+        float g = base / (float)(nk ? nk : 1);
+        const float *a = C.acc[k], *c = C.acc[2];
+        for (i = 0; i < H; i++) {
+            int o = dsp_round(C.ov[k][i] + (a[i] + c[i]) * g);
+            C.ov[k][i] = (a[H + i] + c[H + i]) * g;
+            C.out[C.out_n + 2 * i + k] = (s16)(o > 32767 ? 32767 : o < -32768 ? -32768 : o);
+        }
+    }
+    C.out_n += 2 * H;
 }
 
 /* ---- ADTS ------------------------------------------------------------------------------ */
@@ -758,7 +784,8 @@ static int frame(AudioIn *in)
 static int aac_decode(Decoder *d, AudioIn *in, s16 *out, int max)
 {
     int n = 0;
-    (void)d;
+    C.two = d->stereo;
+    if (d->stereo) max &= ~1;            /* stereo: whole pairs */
     while (n < max) {
         int r;
         if (C.out_at < C.out_n) {
@@ -774,6 +801,7 @@ static int aac_decode(Decoder *d, AudioIn *in, s16 *out, int max)
 static void setup(Decoder *d);
 
 /* Ready once a frame header has been found and checked against the next. */
+__attribute__((optimize("Os")))   /* small over fast: once a file */
 int aac_open(AudioIn *in, Decoder *d)
 {
     u32 at = in->pos;
@@ -786,9 +814,15 @@ int aac_open(AudioIn *in, Decoder *d)
         at += 10 + size;
     }
     C.rate = 0;
+    {   /* what an earlier try searched, not again (past the tag: it was seen then) */
+        u32 h = hunt_at(in, 2);
+        if (h > at) at = h;
+    }
+    in->hunt = in->pos << 2 | 2;
     for (;;) {
         const u8 *p;
         int len;
+        in->hunt_to = at;                /* nothing before here */
         if (at + 7 > in->len) return in->done ? 0 : AUDIO_MORE;
         p = in->buf + at;
         if ((len = header_ok(p)) != 0) {
@@ -825,17 +859,19 @@ static void setup(Decoder *d)
         make_window(s_win_s[1], s_win_n / 8, 1, 6.0);
     }
     for (i = 0; i < MAXCH; i++) C.prev_shape[i] = 0;
-    for (i = 0; i < 1024; i++) C.ov[i] = 0;
+    for (i = 0; i < 1024; i++) C.ov[0][i] = C.ov[1][i] = 0;
     C.out_n = C.out_at = 0;
     C.synced = 1;
     C.rng = 0x1F2E3D4Cu;
     d->kind = "AAC";
     d->rate = C.half ? C.rate / 2 : C.rate;
     d->channels = C.cfg ? C.cfg : 2;
+    d->can_stereo = d->channels == 2;
     d->decode = aac_decode;
 }
 
 /* ---- for MP4 (mp4.c): bare blocks -------------------------------------------- */
+int aac_rate(int sri) { return sri >= 0 && sri < 12 ? RATES[sri] : 0; }
 int aac_raw_open(int sri, int ch, Decoder *d)
 {
     if (sri < 0 || sri >= 12) return 0;
@@ -850,9 +886,10 @@ int aac_raw_open(int sri, int ch, Decoder *d)
 
 /* One block, as MP4 keeps it: 1 if it gave samples (aac_take has them),
  * 2 if it was damaged. */
-int aac_raw(const u8 *p, u32 len)
+int aac_raw(const u8 *p, u32 len, int two)
 {
     if (len > 8192) return 2;
+    C.two = two;
     memcpy(s_frame, p, len);
     s_frame[len] = s_frame[len + 1] = s_frame[len + 2] = s_frame[len + 3] = 0;
     bits_init(&s_b, s_frame, len);
@@ -860,6 +897,13 @@ int aac_raw(const u8 *p, u32 len)
     if (!raw_block()) return 2;
     emit();
     return 1;
+}
+
+void aac_raw_flush(void)
+{
+    int i;
+    C.out_n = C.out_at = 0;
+    for (i = 0; i < 1024; i++) C.ov[0][i] = C.ov[1][i] = 0;
 }
 
 int aac_take(s16 *out, int max)

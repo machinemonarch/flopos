@@ -302,7 +302,7 @@ enum { B_TEXT, B_TAGOPEN, B_TAGNAME, B_ATTRS, B_ANAME, B_AEQ, B_AVAL, B_QVAL, B_
 static int  s_state, s_closing, s_ent_from;
 static char s_tname[32]; static u32 s_tlen;
 static char s_aname[48]; static u32 s_alen;
-static char s_aval[2048]; static u32 s_avlen;
+static char s_aval[2048], *s_av = s_aval; static u32 s_avlen, s_avcap = sizeof s_aval;
 static char s_quote;
 static char s_ent[12]; static u32 s_entlen;
 static char s_raw_tag[16];
@@ -346,6 +346,25 @@ static void text_utf8(u32 cp)
     else { text_byte((char)(0xF0 | (cp >> 18))); text_byte((char)(0x80 | ((cp >> 12) & 0x3F))); text_byte((char)(0x80 | ((cp >> 6) & 0x3F))); text_byte((char)(0x80 | (cp & 0x3F))); }
 }
 
+/* Room for n more bytes of an attribute's value.  value="..." past the
+ * 2 KB here (a form's long text), and an SVG shape's d="..." or
+ * points="...", goes on in the pool, past what is used and the room the
+ * attribute's name takes there, where dom_set_attr finds it; any other
+ * attribute stops at 2 KB. */
+static int av_room(u32 n)
+{
+    u32 k;
+    if (s_avlen + n < s_avcap) return 1;
+    s_aname[s_alen] = 0;
+    if (s_av != s_aval || (!eq(s_aname, "value") && !eq(s_aname, "d") && !eq(s_aname, "points")) || g_pool_used + 64 + s_avlen + n >= DOM_POOL) return 0;
+    s_av = g_pool + g_pool_used + 64;
+    for (k = 0; k < s_avlen; k++) s_av[k] = s_aval[k];
+    s_avcap = DOM_POOL - g_pool_used - 64 < FIELD_MAX + 1 ? DOM_POOL - g_pool_used - 64 : FIELD_MAX + 1;
+    return s_avlen + n < s_avcap;
+}
+static void av_put(char c) { if (av_room(1)) s_av[s_avlen++] = c; }
+#define AV_RESET() (s_alen = s_avlen = 0, s_av = s_aval, s_avcap = sizeof s_aval)
+
 static void aval_utf8(u32 cp)
 {
     char b[4]; int n = 0, i;
@@ -353,8 +372,8 @@ static void aval_utf8(u32 cp)
     else if (cp < 0x800) { b[n++] = (char)(0xC0 | (cp >> 6)); b[n++] = (char)(0x80 | (cp & 0x3F)); }
     else if (cp < 0x10000) { b[n++] = (char)(0xE0 | (cp >> 12)); b[n++] = (char)(0x80 | ((cp >> 6) & 0x3F)); b[n++] = (char)(0x80 | (cp & 0x3F)); }
     else { b[n++] = (char)(0xF0 | (cp >> 18)); b[n++] = (char)(0x80 | ((cp >> 12) & 0x3F)); b[n++] = (char)(0x80 | ((cp >> 6) & 0x3F)); b[n++] = (char)(0x80 | (cp & 0x3F)); }
-    if (s_avlen + (u32)n > sizeof s_aval - 1) return;   /* a letter whole, or not at all */
-    for (i = 0; i < n; i++) s_aval[s_avlen++] = b[i];
+    if (!av_room((u32)n)) return;        /* a letter whole, or not at all */
+    for (i = 0; i < n; i++) s_av[s_avlen++] = b[i];
 }
 
 static void close_to(const char *tag)
@@ -415,10 +434,10 @@ static void end_tag(void)
 
 static void attr_done(void)
 {
-    if (!s_alen || !s_pending) { s_alen = s_avlen = 0; return; }
+    if (!s_alen || !s_pending) { AV_RESET(); return; }
     s_aname[s_alen] = 0;
-    if (!attr_find(s_pending, s_aname)) dom_set_attr(s_pending, s_aname, s_aval, s_avlen);
-    s_alen = s_avlen = 0;
+    if (!attr_find(s_pending, s_aname)) dom_set_attr(s_pending, s_aname, s_av, s_avlen);
+    AV_RESET();
 }
 
 static void tag_done(int self_close)
@@ -495,14 +514,14 @@ void dom_byte(u8 b)
         s_ent[s_entlen] = 0;
         {
             u32 cp = s_entlen ? web_entity(s_ent) : 0;
-            if (s_ent_from == B_TEXT) {
+            if (s_ent_from == B_TEXT || s_ent_from == B_RAW) {
                 if (cp) text_utf8(cp);
                 else { u32 k; text_byte('&'); for (k = 0; k < s_entlen; k++) text_byte(s_ent[k]); if (c == ';') { text_byte(';'); } }
-                s_state = B_TEXT;
+                s_state = s_ent_from;
                 if (c != ';') dom_byte(b);
             } else {
                 if (cp) aval_utf8(cp);
-                else { u32 k; if (s_avlen < sizeof s_aval - 1) s_aval[s_avlen++] = '&'; for (k = 0; k < s_entlen && s_avlen < sizeof s_aval - 1; k++) s_aval[s_avlen++] = s_ent[k]; if (c == ';' && s_avlen < sizeof s_aval - 1) s_aval[s_avlen++] = ';'; }
+                else { u32 k; av_put('&'); for (k = 0; k < s_entlen; k++) av_put(s_ent[k]); if (c == ';') av_put(';'); }
                 s_state = s_ent_from;
                 if (c != ';') dom_byte(b);
             }
@@ -524,7 +543,7 @@ void dom_byte(u8 b)
             if (!s_tlen) { s_state = c == '>' ? B_TEXT : B_TAGNAME; return; }
             s_tname[s_tlen] = 0;
             if (!s_closing) { head_or_body(); start_tag(); }
-            s_alen = s_avlen = 0;
+            AV_RESET();
             if (c == '>') { tag_done(0); return; }
             s_state = c == '/' && !s_closing ? B_SELFCLOSE : B_ATTRS;
             return;
@@ -539,7 +558,7 @@ void dom_byte(u8 b)
         if (c == '>') { attr_done(); tag_done(0); return; }
         if (c == '/') { attr_done(); s_state = B_SELFCLOSE; return; }
         if (c == ' ' || c == '\t' || c == '\n' || c == '\r') return;
-        s_alen = s_avlen = 0;
+        AV_RESET();
         s_state = B_ANAME;
         /* fall through */
     case B_ANAME:
@@ -562,12 +581,12 @@ void dom_byte(u8 b)
         if (c == ' ' || c == '\t' || c == '\n' || c == '\r') { attr_done(); s_state = B_ATTRS; return; }
         if (c == '>') { attr_done(); tag_done(0); return; }
         if (c == '&') { s_state = B_ENT; s_entlen = 0; s_ent_from = B_AVAL; return; }
-        if (s_avlen < sizeof s_aval - 1) s_aval[s_avlen++] = c;
+        av_put(c);
         return;
     case B_QVAL:
         if (c == s_quote) { attr_done(); s_state = B_ATTRS; return; }
         if (c == '&') { s_state = B_ENT; s_entlen = 0; s_ent_from = B_QVAL; return; }
-        if (s_avlen < sizeof s_aval - 1) s_aval[s_avlen++] = c;
+        av_put(c);
         return;
     case B_BANG:
         if (c == '-' && s_cmt_dash >= 0) { if (++s_cmt_dash == 2) { s_state = B_COMMENT; s_cmt_dash = 0; } return; }
@@ -605,6 +624,10 @@ void dom_byte(u8 b)
             for (k = 0; k < s_raw_match; k++) text_byte(k < 2 ? end[k] : s_raw_tag[k - 2]);
             s_raw_match = 0;
             if (c == '<') { s_raw_match = 1; return; }
+            if (c == '&' && s_raw_tag[0] == 't') {   /* <textarea> and <title>: their entities are read */
+                s_state = B_ENT; s_entlen = 0; s_ent_from = B_RAW;
+                return;
+            }
             text_byte(c);
         }
         return;
@@ -1043,7 +1066,7 @@ static int drawn_block(const char *t)
     return in_list(t, b);
 }
 
-static const char *s_keep_attrs[] = { "href", "action", "method", "type", "name", "value", "checked", "selected",
+static const char *s_keep_attrs[] = { "href", "action", "method", "enctype", "type", "name", "value", "checked", "selected",
     "size", "rows", "cols", "alt", "width", "height", "src", "maxlength", "multiple", 0 };
 
 /* A player: an element that carries a sound's address in an attribute
@@ -1287,6 +1310,24 @@ static int table_layout(u32 tab, u8 col, u8 at, int depth)
     return 1;
 }
 
+/* An inline <svg> as a picture: an <img> the page reader sizes as it
+ * would any, its words its <title>'s. */
+static void svg_img(u32 n)
+{
+    const char *v;
+    u32 c, k;
+    out("<img src=\"flopos:svg:"); out_num(n); out("\"");
+    if ((v = dom_attr(n, "width"))) { for (k = 0; v[k]; k++) { } out_attr("width", v, k); }
+    if ((v = dom_attr(n, "height"))) { for (k = 0; v[k]; k++) { } out_attr("height", v, k); }
+    for (c = g_node[n].first; c; c = g_node[c].next)
+        if (eq(dom_tag(c), "title")) {
+            char b[60];
+            out_attr("alt", b, dom_text(c, b, sizeof b));
+            break;
+        }
+    out(">");
+}
+
 static void render(u32 n, u8 col, u8 at, int depth)
 {
     const Node *x = &g_node[n];
@@ -1311,6 +1352,7 @@ static void render(u32 n, u8 col, u8 at, int depth)
     t = dom_tag(n);
     if (eq(t, "head") || eq(t, "script") || eq(t, "style") || eq(t, "template") || eq(t, "title")) return;
     if (eq(t, "noscript") && script_site_on(0)) return;
+    if (eq(t, "svg")) { svg_img(n); return; }
     if (eq(t, "table") && !s_in_table && s_page_w && table_layout(n, x->col ? x->col : col, x->at, depth)) return;
     styled = (x->col && x->col != col) || (x->at != at);
     /* how it sits: as a block, or in the line */

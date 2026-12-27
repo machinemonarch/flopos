@@ -27,9 +27,14 @@
  * effects become XM's effects, and each sample's rate becomes XM's
  * relative note and finetune.  So one player plays all four.
  *
- * Left out: panning (the Sound Blaster here plays mono), IT's new-note
- * actions (a new note cuts the old one), filters, pitch and panning
- * envelopes, and samples' own vibrato.
+ * Each channel sits somewhere between left and right, as its format
+ * says: MOD's the Amiga's left, right, right, left (made less wide), S3M's
+ * and IT's from the song's channel settings, XM's and IT's from the
+ * sample or instrument, moved by pan effects, slides and envelopes.  An
+ * app that plays mono asks for none of it, and pays nothing for it.
+ *
+ * Left out: filters, pitch envelopes, samples' own vibrato, IT's random
+ * pan, and surround (played in the middle).
  *
  * A song plays on round its own loop -- most jump back to the start, or
  * to where their loop begins, and chiptunes are made to go round -- until
@@ -62,6 +67,7 @@ enum { F_MOD, F_XM, F_S3M, F_IT };
 #define E_VSL     0x29                   /* Dxy, with its fine slides and memory */
 #define E_PUP     0x2A                   /* Fxx, and Exx below: one memory  */
 #define E_PDN     0x2B                   /*   for both, fine ones included  */
+#define E_PSL     0x2C                   /* IT's Pxy: pan slide, as Dxy     */
 
 #define NOTE_OFF  97                     /* the key let go                  */
 #define NOTE_CUT  98                     /* S3M's and IT's ^^: silence      */
@@ -74,16 +80,26 @@ typedef struct {
     u8   vol;
     s8   relnote;
     u8   gv;                             /* IT's own volume for it, 0..64   */
+    s16  pan;                            /* where a note of it sits, 0..256; -1 it does not say */
 } Sample;
+
+/* An envelope: points of (tick, value), the value 0..64 (a pan envelope's
+ * 32 is the middle). */
+typedef struct {
+    u16  p[ENVPTS][2];
+    u8   n, sus, ls, le;
+    u8   type;                           /* 1 on, 2 sustain, 4 loop         */
+} Env;
 
 typedef struct {
     u8      keymap[96];                  /* note -> smp[]; 255 for none     */
     s8      shift[96];                   /* IT: the note it plays instead, as a change */
     Sample *smp[16];
     int     nsmp;
-    u16     env[ENVPTS][2];              /* tick, value 0..64               */
-    int     envn, envsus, envls, envle;
-    u8      envtype;                     /* 1 on, 2 sustain, 4 loop         */
+    Env     ve, pe;                      /* volume and pan envelopes        */
+    s16     pan;                         /* IT: where its notes sit, 0..256; -1 it does not say */
+    s8      pps;                         /* IT: higher notes further right by this ... */
+    u8      ppc;                         /*   ... from this note (pitch-pan separation) */
     u8      fades;                       /* IT: a key let go fades, envelope or not */
     u8      gv;                          /* IT's volume for the instrument, 0..64 */
     u8      nna;                         /* IT: a new note 0 cuts this one, 1 lets it
@@ -93,7 +109,7 @@ typedef struct {
     int     fadeout;
 } Instr;
 
-typedef struct { u8 note, ins, vol, eff, par; } Note;
+typedef struct { u8 note, ins, vol, eff, par, vpan; } Note;   /* vpan: IT's volume-column pan + 1, or 0 */
 
 typedef struct {
     Sample *s;
@@ -104,6 +120,8 @@ typedef struct {
     int     portaspd, porta_up, porta_dn, fporta_up, fporta_dn, vslide, xfporta_up, xfporta_dn;
     int     vibpos, vibspd, vibdep, trempos, tremspd, tremdep;
     int     keyoff, fade, envtick, envval;
+    int     pan, ptick, pval, fpan;      /* pan 0 left .. 128 middle .. 256 right; its envelope; the two as heard */
+    int     pmemo;                       /* pan slide's memory              */
     int     retrig, cut_at, delay_at, ploop_row, ploop_n, offset, ofs_par, hiofs;
     int     arp;                         /* period added this tick          */
     int     vib;                         /* period added by vibrato         */
@@ -117,6 +135,8 @@ typedef struct {
 
 static struct {
     int     fmt, xm, nch, nord, npat, ninst;  /* xm: XM's pitch and effects (XM, S3M, IT) */
+    int     mono, stereo;                /* the song says mono; the app wants left and right */
+    int     pan7;                        /* MOD: its 8xx pans are 0..80, not 0..FF */
     u8      order[256];
     int     rows[256];
     Sample  smp[SAMPLES];
@@ -220,7 +240,8 @@ static void one_sample(Instr *in, Sample *s)
     int k;
     for (k = 0; k < 96; k++) in->keymap[k] = 0;
     in->smp[0] = s; in->nsmp = 1;
-    in->envtype = 0; in->envn = 0; in->fadeout = 0; in->fades = 0;
+    in->ve.type = 0; in->ve.n = 0; in->pe.type = 0; in->pe.n = 0; in->fadeout = 0; in->fades = 0;
+    in->pan = -1; in->pps = 0;
 }
 
 static void clamp_loop(Sample *s)
@@ -245,11 +266,31 @@ static void orders(const u8 *o, int n)
     T.nord = k;
 }
 
+/* Pans as the formats write them, as 0..256: XM's (and IT's X) 0..255,
+ * S3M's 0..15, IT's 0..64. */
+static int pan255(int x) { return x >= 255 ? 256 : x; }
+static int pan15(int x)  { return ((x & 15) * 256 + 7) / 15; }
+
+/* An envelope from an IT instrument: flags, points, loop and sustain
+ * loop, then the points as (value, tick); add is put to each value, and
+ * the values kept to 0..64. */
+static void it_env(Env *v, const u8 *e, int add)
+{
+    int j, num = e[1] > ENVPTS ? ENVPTS : e[1];
+    v->type = (u8)((e[0] & 1 ? 1 : 0) | (e[0] & 4 ? 2 : 0) | (e[0] & 2 ? 4 : 0));
+    v->n = (u8)num; v->ls = e[2]; v->le = e[3]; v->sus = e[4];
+    for (j = 0; j < num; j++) {
+        int y = (s8)e[6 + 3 * j] + add;
+        v->p[j][1] = (u16)(y < 0 ? 0 : y > 64 ? 64 : y);
+        v->p[j][0] = (u16)le16(e + 7 + 3 * j);
+    }
+}
+
 /* ---- MOD ---------------------------------------------------------------------- */
 static int load_mod(const u8 *d, u32 n)
 {
     int i, maxpat = 0, ch = 0;
-    u32 at;
+    u32 at, q;
     const u8 *sig = d + 1080;
 
     if (n < 1084) return 0;
@@ -269,7 +310,15 @@ static int load_mod(const u8 *d, u32 n)
     at = 1084 + (u32)T.npat * 64 * (u32)ch * 4;
     if (at > n) return 0;
     for (i = 0; i < 256; i++) T.rows[i] = 64;
-    for (i = 0; i < ch; i++) R.on[i] = 1;
+    /* The Amiga's own: channels 1 and 4 left, 2 and 3 right (and on so
+     * for more), made less wide in mixing (mix). */
+    for (i = 0; i < ch; i++) { R.on[i] = 1; T.ch[i].pan = (i & 3) == 1 || (i & 3) == 2 ? 256 : 0; }
+    /* ProTracker has no pan effect; PC trackers made 8xx one, some as
+     * 00..FF and some as 00..80.  A song none of whose 8xx go past 80 is
+     * taken as the second kind. */
+    T.pan7 = 1;
+    for (q = 1084 + 2; q < at; q += 4)                 /* the effect's place in each cell */
+        if ((d[q] & 15) == 8 && d[q + 1] > 0x80) { T.pan7 = 0; break; }
 
     /* Samples follow the patterns, in order. */
     T.nsmp = 31; T.ninst = 31;
@@ -321,7 +370,7 @@ static u32 xm_cell(u32 at, u32 end, Note *np)
 {
     const u8 *d = R.d;
     Note n;
-    n.note = n.ins = n.vol = n.eff = n.par = 0;
+    n.note = n.ins = n.vol = n.eff = n.par = n.vpan = 0;
     if (at < end) {
         u8 b = d[at];
         if (b & 0x80) {
@@ -400,7 +449,8 @@ static int load_xm(u8 *d, u32 n)
         if (at > n || n - at < 29) return 0;
         ih = le32(d + at);
         ns = (int)le16(d + at + 27);
-        in->nsmp = 0; in->envtype = 0; in->fadeout = 0; in->envn = 0;
+        in->nsmp = 0; in->ve.type = 0; in->fadeout = 0; in->ve.n = 0; in->pe.type = 0; in->pe.n = 0;
+        in->pan = -1; in->pps = 0;
         for (k = 0; k < 96; k++) in->keymap[k] = 0;
         if (ns > 16) ns = 16;
         if (ns > 0) {
@@ -408,10 +458,14 @@ static int load_xm(u8 *d, u32 n)
             if (n - at < 243) return 0;
             sh = le32(h + 29);
             for (k = 0; k < 96; k++) in->keymap[k] = h[33 + k] < 16 ? h[33 + k] : 0;
-            for (k = 0; k < 12; k++) { in->env[k][0] = (u16)le16(h + 129 + 4 * k); in->env[k][1] = (u16)le16(h + 131 + 4 * k); }
-            in->envn = h[225] > 12 ? 12 : h[225];
-            in->envsus = h[227]; in->envls = h[228]; in->envle = h[229];
-            in->envtype = h[233];
+            for (k = 0; k < 12; k++) { in->ve.p[k][0] = (u16)le16(h + 129 + 4 * k); in->ve.p[k][1] = (u16)le16(h + 131 + 4 * k); }
+            in->ve.n = h[225] > 12 ? 12 : h[225];
+            in->ve.sus = h[227]; in->ve.ls = h[228]; in->ve.le = h[229];
+            in->ve.type = h[233];
+            for (k = 0; k < 12; k++) { in->pe.p[k][0] = (u16)le16(h + 177 + 4 * k); in->pe.p[k][1] = (u16)le16(h + 179 + 4 * k); }
+            in->pe.n = h[226] > 12 ? 12 : h[226];
+            in->pe.sus = h[230]; in->pe.ls = h[231]; in->pe.le = h[232];
+            in->pe.type = h[234];
             in->fadeout = (int)le16(h + 239);
         }
         if (ih > n - at) return 0;
@@ -428,6 +482,7 @@ static int load_xm(u8 *d, u32 n)
             s->finetune = (s8)h[13];
             s->loop = h[14] & 3; if (s->loop == 3) s->loop = 1;
             s->relnote = (s8)h[16];
+            s->pan = (s16)pan255(h[15]);
             s->data = (s8 *)(h[14] & 16 ? (void *)1 : (void *)0);   /* 16-bit, noted */
             in->smp[in->nsmp++] = s;
         }
@@ -495,17 +550,24 @@ static void letter(Note *n, int cmd, int p)
     case 'L': slide_letter(n, p, 5); break;
     case 'M': if (T.fmt == F_IT) { n->eff = E_CHVOL; n->par = (u8)p; } break;
     case 'O': n->eff = 9; n->par = (u8)p; break;
+    case 'P': if (T.fmt == F_IT) { n->eff = E_PSL; n->par = (u8)p; } break;
     case 'Q': n->eff = 0x1B; n->par = (u8)p; break;           /* retrigger   */
     case 'R': n->eff = 7; n->par = (u8)p; break;              /* tremolo     */
     case 'S':
         if (hi == 0xA && T.fmt == F_IT) { n->eff = E_HIOFS; n->par = (u8)lo; }
         else if (hi == 0xB) { n->eff = 0x0E; n->par = (u8)(0x60 | lo); }   /* loop  */
         else if (hi >= 0xC && hi <= 0xE) { n->eff = 0x0E; n->par = (u8)(hi << 4 | lo); }
+        else if (hi == 0x8) { n->eff = 0x0E; n->par = (u8)(0x80 | lo); }   /* pan, 0..15 */
         break;
     case 'T': n->eff = E_TEMPO; n->par = (u8)p; break;
     case 'U': n->eff = 4; n->par = (u8)((p & 0xF0) | ((lo + 3) >> 2)); break;   /* fine vibrato */
     case 'V': n->eff = 0x10; n->par = (u8)(T.fmt == F_IT ? p / 2 : p); break;
     case 'W': n->eff = 0x11; n->par = (u8)p; break;
+    case 'X':                                                 /* pan: IT's 0..255, S3M's 0..128 (164 surround) */
+        n->eff = 8;
+        if (T.fmt == F_IT) n->par = (u8)p;
+        else n->par = (u8)(p == 0xA4 ? 128 : p >= 0x80 ? 255 : p * 2);
+        break;
     }
 }
 
@@ -557,6 +619,17 @@ static int load_s3m(u8 *d, u32 n)
     T.gvol = d[48] && d[48] <= 64 ? d[48] : 64;
     T.speed = d[49] ? d[49] : 6;
     T.bpm = d[50] >= 32 ? d[50] : 125;
+    /* Where each channel sits: its settings say left (0-7) or right
+     * (8-15), at 3 and 12 of 0..15, unless the song's own pans follow the
+     * pointers (252 at 53 says so; bit 5 of each says it is given).  With
+     * bit 7 of the master volume clear the song is mono. */
+    T.mono = !(d[51] & 128);
+    for (c = 0; c < 32; c++) {
+        int pp = d[64 + c] < 8 ? 3 : 12;
+        u32 at = base + 2u * (u32)(nins + npat) + (u32)c;
+        if (d[53] == 252 && at < n && (d[at] & 32)) pp = d[at] & 15;
+        T.ch[c].pan = pan15(pp);
+    }
 
     /* Instruments are samples.  Their data is made signed 8-bit in place. */
     T.ninst = T.nsmp = nins;
@@ -619,6 +692,7 @@ static void it_cell(Note *n, int note, int ins, int vp, int cmd, int par)
         if (!n->eff && !n->par) { n->eff = 3; n->par = spd[vp - 193]; }
         else { int k = (spd[vp - 193] + 15) / 16; n->vol = (u8)(0xF0 + (k > 15 ? 15 : k)); }
     } else if (vp >= 203 && vp <= 212) n->vol = (u8)(0xB0 + vp - 203);   /* vibrato */
+    else if (vp >= 128 && vp <= 192) n->vpan = (u8)(vp - 128 + 1);       /* pan, 0..64 */
 }
 
 static void it_reset(void)
@@ -730,7 +804,12 @@ static int load_it(u8 *d, u32 n, u32 room)
     T.gvol = d[48] >= 128 ? 64 : d[48] / 2;
     T.speed = d[50] ? d[50] : 6;
     T.bpm = d[51] >= 32 ? d[51] : 125;
-    for (c = 0; c < 64; c++) { R.on[c] = !(d[64 + c] & 128); T.ch[c].cvol = d[128 + c] > 64 ? 64 : d[128 + c]; }
+    T.mono = !(flags & 1);
+    for (c = 0; c < 64; c++) {
+        int pp = d[64 + c] & 127;
+        R.on[c] = !(d[64 + c] & 128); T.ch[c].cvol = d[128 + c] > 64 ? 64 : d[128 + c];
+        T.ch[c].pan = pp <= 64 ? pp * 4 : 128;     /* 100: surround, played in the middle */
+    }
 
     /* Samples: signed 8-bit in place, or unpacked into the room after the
      * file.  A packed one there's no room for stays silent. */
@@ -744,6 +823,7 @@ static int load_it(u8 *d, u32 n, u32 room)
         if (p > n - 80 || !same(h, "IMPS")) continue;
         fl = h[18]; cvt = h[46]; wide = (fl & 2) != 0;
         s->gv = h[17] > 64 ? 64 : h[17];
+        if (h[47] & 128) s->pan = (s16)((h[47] & 127) > 64 ? 256 : (h[47] & 127) * 4);   /* its own pan, if bit 7 */
         s->vol = h[19] > 64 ? 64 : h[19];
         rate_to_pitch(s, le32(h + 60));
         len = le32(h + 48); at = le32(h + 72);
@@ -776,23 +856,20 @@ static int load_it(u8 *d, u32 n, u32 room)
             const u8 *h = d + p;
             int j;
             for (k = 0; k < 96; k++) in->keymap[k] = 255;
-            in->nsmp = 0; in->envtype = 0; in->envn = 0; in->fades = 1;
+            in->nsmp = 0; in->ve.type = 0; in->ve.n = 0; in->pe.type = 0; in->pe.n = 0; in->fades = 1;
+            in->pan = -1; in->pps = 0;
             for (k = 0; k < 96; k++) in->shift[k] = 0;
             if (n < 554 || p > n - 554 || !same(h, "IMPI")) continue;
             if (cmwt >= 0x200) {
                 in->nna = h[17] <= 3 ? h[17] : 0;
                 in->dct = h[18] <= 3 ? h[18] : 0;
                 in->dca = h[19] <= 2 ? h[19] : 0;
-                const u8 *e = h + 304;                 /* the volume envelope */
-                int num = e[1] > ENVPTS ? ENVPTS : e[1];
                 in->fadeout = (int)le16(h + 20) * 64;
                 in->gv = h[24] >= 128 ? 64 : h[24] / 2;
-                in->envtype = (u8)((e[0] & 1 ? 1 : 0) | (e[0] & 4 ? 2 : 0) | (e[0] & 2 ? 4 : 0));
-                in->envn = num; in->envls = e[2]; in->envle = e[3]; in->envsus = e[4];
-                for (j = 0; j < num; j++) {
-                    in->env[j][1] = e[6 + 3 * j] > 64 ? 64 : e[6 + 3 * j];
-                    in->env[j][0] = (u16)le16(e + 7 + 3 * j);
-                }
+                if (!(h[25] & 128)) in->pan = (s16)(h[25] > 64 ? 256 : h[25] * 4);   /* its pan, unless bit 7 */
+                in->pps = (s8)h[22]; in->ppc = h[23];
+                it_env(&in->ve, h + 304, 0);           /* volume, 0..64       */
+                it_env(&in->pe, h + 386, 32);          /* pan, -32..32        */
             } else
                 in->fadeout = (int)le16(h + 20) * 128;  /* Impulse Tracker 1's  */
             /* The keyboard: a sample for each note.  XM's note 1 is IT's 12. */
@@ -847,7 +924,7 @@ static void read_row(int pat, int row)
 {
     u32 at, end;
     int c;
-    for (c = 0; c < T.nch; c++) s_row[c].note = s_row[c].ins = s_row[c].vol = s_row[c].eff = s_row[c].par = 0;
+    for (c = 0; c < T.nch; c++) s_row[c].note = s_row[c].ins = s_row[c].vol = s_row[c].eff = s_row[c].par = s_row[c].vpan = 0;
     if (pat >= T.npat) return;
     if (T.fmt == F_MOD) { mod_row(pat, row); return; }
     end = R.end[pat];
@@ -913,6 +990,18 @@ static Sample *pick(Instr *in, int note)
     return in->smp[k < in->nsmp ? k : 0];
 }
 
+/* Where a note from an instrument sits: its sample's pan (XM's always
+ * says; IT's may), else its instrument's (IT), moved by how high the
+ * note is (IT's pitch-pan separation); else where the channel was. */
+static void take_pan(Chan *c, const Instr *in, const Sample *s, int note)
+{
+    int p = c->pan;
+    if (s && s->pan >= 0) p = s->pan;
+    else if (in->pan >= 0) p = in->pan;
+    if (in->pps && note >= 1 && note <= 96) p += (note + 11 - in->ppc) * in->pps / 2;
+    c->pan = p < 0 ? 0 : p > 256 ? 256 : p;
+}
+
 static void trigger(Chan *c, int note, int ins)
 {
     Sample *s;
@@ -931,7 +1020,7 @@ static void trigger(Chan *c, int note, int ins)
     if (c->pos >= s->len) c->pos = s->len ? s->len - 1 : 0;
     c->offset = 0;
     c->frac = 0; c->dir = 1; c->on = 1;
-    c->keyoff = 0; c->fade = 65536; c->envtick = 0;
+    c->keyoff = 0; c->fade = 65536; c->envtick = 0; c->ptick = 0;
     c->vibpos = 0; c->trempos = 0;
 }
 
@@ -941,6 +1030,13 @@ static void vslide(Chan *c, int par)
     if (up) c->vol += up; else c->vol -= dn;
     if (c->vol > 64) c->vol = 64;
     if (c->vol < 0) c->vol = 0;
+}
+
+static void pan_by(Chan *c, int d)
+{
+    c->pan += d;
+    if (c->pan < 0) c->pan = 0;
+    if (c->pan > 256) c->pan = 256;
 }
 
 static void porta_to(Chan *c)
@@ -955,7 +1051,7 @@ static int pmul(void) { return T.xm ? 4 : 1; }
 static void key_off(Chan *c)
 {
     c->keyoff = 1;
-    if (!c->in || (!(c->in->envtype & 1) && !c->in->fades)) c->vol = 0;
+    if (!c->in || (!(c->in->ve.type & 1) && !c->in->fades)) c->vol = 0;
 }
 
 static void set_tempo(int bpm)
@@ -965,25 +1061,40 @@ static void set_tempo(int bpm)
     if (T.tick_len < 1) T.tick_len = 1;
 }
 
+/* An envelope's value at *tick, which then moves on: unless held at the
+ * sustain point until the key is let go, and round its loop.  none: the
+ * value when it is off. */
+static int env_run(const Env *e, int *tick, int keyoff, int none)
+{
+    int k, t = *tick, v;
+    if (!(e->type & 1) || e->n < 1) return none;
+    for (k = 0; k + 1 < e->n && t >= e->p[k + 1][0]; k++) { }
+    if (k + 1 >= e->n) v = e->p[e->n - 1][1];
+    else {
+        int t0 = e->p[k][0], t1 = e->p[k + 1][0], v0 = e->p[k][1], v1 = e->p[k + 1][1];
+        v = t1 > t0 ? v0 + (v1 - v0) * (t - t0) / (t1 - t0) : v0;
+    }
+    if (v > 64) v = 64;
+    if ((e->type & 2) && !keyoff && e->sus < e->n && t == e->p[e->sus][0]) return v;
+    t++;
+    if ((e->type & 4) && e->le < e->n && e->ls < e->n && t > e->p[e->le][0]) t = e->p[e->ls][0];
+    *tick = t;
+    return v;
+}
+
+/* Both envelopes a tick on, and where the voice is heard: the pan
+ * envelope moves it towards a side by as much room as there is that way. */
 static void envelope(Chan *c)
 {
-    Instr *in = c->in;
-    int k, t;
-    if (!in || !(in->envtype & 1) || in->envn < 1) { c->envval = 64; return; }
-    t = c->envtick;
-    for (k = 0; k + 1 < in->envn && t >= in->env[k + 1][0]; k++) { }
-    if (k + 1 >= in->envn) c->envval = in->env[in->envn - 1][1];
+    int p = c->pan, room;
+    if (!c->in) { c->envval = 64; c->pval = 32; }
     else {
-        int t0 = in->env[k][0], t1 = in->env[k + 1][0], v0 = in->env[k][1], v1 = in->env[k + 1][1];
-        c->envval = t1 > t0 ? v0 + (v1 - v0) * (t - t0) / (t1 - t0) : v0;
+        c->envval = env_run(&c->in->ve, &c->envtick, c->keyoff, 64);
+        c->pval = env_run(&c->in->pe, &c->ptick, c->keyoff, 32);
     }
-    if (c->envval > 64) c->envval = 64;
-    /* Move on, unless held at the sustain point until the key is let go. */
-    if ((in->envtype & 2) && !c->keyoff && in->envsus < in->envn && t == in->env[in->envsus][0]) return;
-    c->envtick++;
-    if ((in->envtype & 4) && in->envle < in->envn && in->envls < in->envn &&
-        c->envtick > in->env[in->envle][0])
-        c->envtick = in->env[in->envls][0];
+    room = p < 128 ? p : 256 - p;
+    p += (c->pval - 32) * room / 32;
+    c->fpan = T.mono ? 128 : p < 0 ? 0 : p > 256 ? 256 : p;
 }
 
 /* IT: an instrument can say that its note goes on sounding when a new
@@ -1041,13 +1152,13 @@ static void background_tick(void)
         Chan *v = &s_bg[k];
         if (!v->on) continue;
         envelope(v);
-        if (v->keyoff && ((v->in->envtype & 1) || v->in->fades)) {
+        if (v->keyoff && ((v->in->ve.type & 1) || v->in->fades)) {
             v->fade -= v->in->fadeout;
             if (v->fade <= 0) { v->fade = 0; v->on = 0; }
         }
         /* An envelope that has ended at nothing is the end of the note. */
-        if ((v->in->envtype & 1) && v->envval == 0 && !(v->in->envtype & 4) &&
-            v->envtick > v->in->env[v->in->envn - 1][0]) v->on = 0;
+        if ((v->in->ve.type & 1) && v->envval == 0 && !(v->in->ve.type & 4) &&
+            v->envtick > v->in->ve.p[v->in->ve.n - 1][0]) v->on = 0;
     }
 }
 
@@ -1078,8 +1189,8 @@ static void row_start(void)
             Sample *s = in->nsmp ? in->smp[0] : 0;
             if (T.xm && n->note && n->note <= 96) s = pick(in, n->note);
             else if (T.fmt >= F_S3M && c->s) s = c->s;
-            if (s) c->vol = c->base_vol = s->vol;
-            if (!n->note || porta) { c->in = in; c->keyoff = 0; c->fade = 65536; c->envtick = 0; }
+            if (s) { c->vol = c->base_vol = s->vol; take_pan(c, in, s, n->note); }
+            if (!n->note || porta) { c->in = in; c->keyoff = 0; c->fade = 65536; c->envtick = 0; c->ptick = 0; }
         }
         if (n->note == NOTE_CUT) { c->vol = 0; c->on = 0; }
         else if (n->note == NOTE_OFF) key_off(c);
@@ -1104,6 +1215,8 @@ static void row_start(void)
         else if ((n->vol & 0xF0) == 0xA0) c->vibspd = n->vol & 15;
         else if ((n->vol & 0xF0) == 0xB0) { if (n->vol & 15) c->vibdep = n->vol & 15; }
         else if ((n->vol & 0xF0) == 0xF0) { if (n->vol & 15) c->portaspd = (n->vol & 15) * 16; }
+        else if ((n->vol & 0xF0) == 0xC0) c->pan = (n->vol & 15) * 16;   /* XM: pan, 0..15 */
+        if (n->vpan) c->pan = (n->vpan - 1) * 4;                       /* IT: pan, 0..64 */
 
         switch (eff) {
         case 0x1: if (par || !T.xm) c->porta_up = par; break;
@@ -1112,6 +1225,7 @@ static void row_start(void)
         case 0x4: if (par & 15) c->vibdep = par & 15; if (par >> 4) c->vibspd = par >> 4; break;
         case 0x5: case 0x6: case 0xA: if (par || !T.xm) c->vslide = par; break;
         case 0x7: if (par & 15) c->tremdep = par & 15; if (par >> 4) c->tremspd = par >> 4; break;
+        case 0x8: c->pan = T.fmt == F_MOD && T.pan7 ? par * 2 : pan255(par); break;
         case 0xB: T.next_ord = par; T.next_row = 0; T.jump = 1; break;
         case 0xC: c->vol = par > 64 ? 64 : par; break;
         case 0xD: if (!T.jump) T.next_ord = T.ord + 1;
@@ -1120,6 +1234,7 @@ static void row_start(void)
             switch (par >> 4) {
             case 0x1: if (par & 15) c->fporta_up = par & 15; c->period -= c->fporta_up * pmul(); break;
             case 0x2: if (par & 15) c->fporta_dn = par & 15; c->period += c->fporta_dn * pmul(); break;
+            case 0x8: if (T.fmt != F_XM) c->pan = pan15(par); break;   /* S3M's, IT's S8x; PC MODs' E8x */
             case 0x6:
                 if (!(par & 15)) c->ploop_row = T.row;
                 else {
@@ -1142,6 +1257,15 @@ static void row_start(void)
         case 0x10: T.gvol = par > 64 ? 64 : par; break;          /* G */
         case 0x11: if (par) c->gvslide = par; break;             /* H */
         case 0x15: c->envtick = par; break;                      /* L */
+        case 0x19: if (par) c->pmemo = par; break;               /* P: every tick but the first */
+        case E_PSL: {                                            /* IT's P: right by y, left by x */
+            int hi, lo;
+            if (par) c->pmemo = par;
+            hi = c->pmemo >> 4; lo = c->pmemo & 15;
+            if (lo == 15 && hi) pan_by(c, -hi * 4);              /* fine, now */
+            else if (hi == 15 && lo) pan_by(c, lo * 4);
+            break;
+        }
         case 0x1B: if (par) c->mretrig_par = par; break;         /* R */
         case 0x21:                                               /* X */
             if ((par >> 4) == 1) c->period -= (par & 15);
@@ -1188,7 +1312,12 @@ static void tick_effects(void)
         if (c->delay_at == T.tick) {
             Note *d = &c->delayed;
             if (d->note && d->note <= 96) {
-                if (d->ins && d->ins <= T.ninst && T.ins[d->ins - 1].nsmp) c->vol = T.ins[d->ins - 1].smp[0]->vol;
+                if (d->ins && d->ins <= T.ninst && T.ins[d->ins - 1].nsmp) {
+                    Instr *in = &T.ins[d->ins - 1];
+                    Sample *s = T.xm && pick(in, d->note) ? pick(in, d->note) : in->smp[0];
+                    c->vol = in->smp[0]->vol;
+                    take_pan(c, in, s, d->note);
+                }
                 trigger(c, d->note, d->ins);
             } else if (d->note == NOTE_CUT) { c->vol = 0; c->on = 0; }
             else if (d->note == NOTE_OFF) key_off(c);
@@ -1203,6 +1332,8 @@ static void tick_effects(void)
         if ((vc & 0xF0) == 0x70) { c->vol += vc & 15; if (c->vol > 64) c->vol = 64; }
         if ((vc & 0xF0) == 0xB0 || (vc & 0xF0) == 0xA0) { c->vibpos += c->vibspd; c->vib = wave(c->vibpos) * c->vibdep / 64; }
         if ((vc & 0xF0) == 0xF0) porta_to(c);
+        if ((vc & 0xF0) == 0xD0) pan_by(c, -(vc & 15));                /* XM: pan slides */
+        if ((vc & 0xF0) == 0xE0) pan_by(c, vc & 15);
 
         switch (eff) {
         case 0x0:
@@ -1233,6 +1364,12 @@ static void tick_effects(void)
             if ((c->mretrig_par & 15) && T.tick % (c->mretrig_par & 15) == 0 && c->s) { c->pos = 0; c->frac = 0; }
             break;
         case E_VSL: if (c->dnorm) vslide(c, c->vslide); break;
+        case 0x19: pan_by(c, (c->pmemo >> 4) ? c->pmemo >> 4 : -(c->pmemo & 15)); break;   /* XM's P */
+        case E_PSL:                                              /* IT's P */
+            if ((c->pmemo & 15) == 15 && (c->pmemo >> 4)) break;
+            if ((c->pmemo >> 4) == 15 && (c->pmemo & 15)) break;
+            pan_by(c, (c->pmemo & 15) ? (c->pmemo & 15) * 4 : -(c->pmemo >> 4) * 4);
+            break;
         case E_PUP: case E_PDN: c->period += c->pslide; break;
         case E_TEMPO:                                           /* IT: T0x down, T1x up */
             if (par < 0x20 && T.fmt == F_IT) set_tempo(T.bpm + ((par >> 4) ? (par & 15) : -(par & 15)));
@@ -1256,7 +1393,7 @@ static void tick(void)
     for (i = 0; i < T.nch; i++) {
         Chan *c = &T.ch[i];
         envelope(c);
-        if (c->keyoff && c->in && ((c->in->envtype & 1) || c->in->fades)) {
+        if (c->keyoff && c->in && ((c->in->ve.type & 1) || c->in->fades)) {
             c->fade -= c->in->fadeout;
             if (c->fade < 0) c->fade = 0;
         }
@@ -1280,33 +1417,53 @@ static void tick(void)
 }
 
 /* ---- mixing ------------------------------------------------------------------ */
-static s32 s_acc[2048];
+static s32 s_acc[2048];                  /* n samples, or n/2 frames of left, right */
 
-/* One voice's n samples, added into s_acc, at volume v (0..4096).
+/* The stretch a voice plays without meeting an end, a sample at a time:
+ * the two nearest of the recording, the line between them, and ADD to
+ * put a (that point) into acc. */
+#define RUN(ADD) for (k = 0; k < cnt; k++) {                                   \
+        s32 a = data[pos];                                                     \
+        a += ((data[pos + 1] - a) * (s32)(frac >> 1)) >> 15;                   \
+        ADD;                                                                   \
+        frac += step; pos += frac >> 16; frac &= 0xFFFF;                       \
+    }
+
+/* One voice's n samples (frames, in stereo), added into s_acc, at volume
+ * vl on the left and vr on the right (0..4096; in mono vl).
  *
  * Most of the work is the stretch between a voice's loop points, done in
  * a tight loop with the position in registers and nothing to check.  The
  * samples where it meets a loop's end or the sample's end, or plays
- * backwards (a ping-pong loop), are done one at a time, carefully. */
-static void mix_voice(Chan *c, int n, int v)
+ * backwards (a ping-pong loop), are done one at a time, carefully.
+ *
+ * In stereo a voice on one side only, or in the middle, costs what it
+ * does in mono, give or take a store; only one between costs a second
+ * multiply. */
+static void mix_voice(Chan *c, int n, int vl, int vr)
 {
     Sample *s = c->s;
     const s8 *data = s->data;
-    int i = 0;
+    s32 *base = s_acc;
+    int i = 0, how, st = T.stereo ? 2 : 1;      /* how: 0 mono, 1 one side, 2 both alike, 3 each its own */
+    if (!T.stereo) how = 0;
+    else if (vl == vr) how = 2;
+    else if (!vr) how = 1;
+    else if (!vl) { how = 1; base = s_acc + 1; vl = vr; }
+    else how = 3;
     while (i < n && c->on) {
         if (c->dir > 0 && c->step < (1u << 20)) {
             u32 end = s->loop ? s->lstart + s->llen : s->len, cnt;
             if (c->pos + 2 <= end) {
                 /* As many as keep pos + 1 inside, so no checks are needed. */
                 u32 r = end - 2 - c->pos, pos = c->pos, frac = c->frac, step = c->step, k;
-                s32 *acc = s_acc + i;
+                s32 *acc = base + i * st;
                 cnt = r >= 0x8000 || !step ? (u32)(n - i) : (((r + 1) << 16) - 1 - frac) / step + 1;
                 if (cnt > (u32)(n - i)) cnt = (u32)(n - i);
-                for (k = 0; k < cnt; k++) {
-                    s32 a = data[pos];
-                    acc[k] += (a + (((data[pos + 1] - a) * (s32)(frac >> 1)) >> 15)) * v;
-                    frac += step; pos += frac >> 16; frac &= 0xFFFF;
-                }
+                if (how == 0)      RUN(acc[k] += a * vl)
+                else if (how == 1) RUN(acc[2 * k] += a * vl)
+                else if (how == 2) RUN(a *= vl; acc[2 * k] += a; acc[2 * k + 1] += a)
+                else               RUN(acc[2 * k] += a * vl; acc[2 * k + 1] += a * vr)
                 c->pos = pos; c->frac = frac;
                 i += (int)cnt;
                 if (pos >= end) {                          /* as one step would have */
@@ -1322,7 +1479,9 @@ static void mix_voice(Chan *c, int n, int v)
             u32 p = c->pos, q = p + 1;
             if (q >= s->len) q = s->loop ? s->lstart : p;
             a = data[p]; b = data[q];
-            s_acc[i] += (a + (((b - a) * (s32)(c->frac >> 1)) >> 15)) * v;
+            a += ((b - a) * (s32)(c->frac >> 1)) >> 15;
+            base[i * st] += a * vl;
+            if (how >= 2) base[i * st + 1] += a * vr;
             i++;
             if (c->dir > 0) {
                 c->frac += c->step; c->pos += c->frac >> 16; c->frac &= 0xFFFF;
@@ -1354,6 +1513,51 @@ static void skip_voice(Chan *c, int n)
     else if (!s->loop && c->pos >= s->len) c->on = 0;
 }
 
+/* A voice moved on n samples exactly as mix_voice moves it, without a
+ * sound made: after a jump (tracker_seek) it is where playing would have
+ * left it, a ping-pong loop's way included.  The stretches between a
+ * loop's ends are worked out at once, so a jump stays quick. */
+static void move_voice(Chan *c, int n)
+{
+    Sample *s = c->s;
+    while (n > 0 && c->on) {
+        u32 step = c->step, t = c->frac + (u32)n * step, k;   /* t: where n steps take it, under 2^31 + 2^16 */
+        if (step >= (1u << 20)) {                  /* over 16 samples a step: one at a time, as mixed */
+            if (c->dir > 0) {
+                c->frac += step; c->pos += c->frac >> 16; c->frac &= 0xFFFF;
+                if (s->loop && c->pos >= s->lstart + s->llen) {
+                    if (s->loop == 2) { c->dir = -1; c->pos = s->lstart + s->llen - 1 - (c->pos - (s->lstart + s->llen)) % s->llen; }
+                    else c->pos = s->lstart + (c->pos - s->lstart) % s->llen;
+                } else if (!s->loop && c->pos >= s->len) c->on = 0;
+            } else {
+                u32 back;
+                c->frac += step; back = c->frac >> 16; c->frac &= 0xFFFF;
+                if (c->pos < s->lstart + back) { c->dir = 1; c->pos = s->lstart; }
+                else c->pos -= back;
+            }
+            n--;
+            continue;
+        }
+        if (c->dir > 0) {
+            u32 end = s->loop ? s->lstart + s->llen : s->len;
+            if (c->pos < end && c->pos + (t >> 16) < end) { c->pos += t >> 16; c->frac = t & 0xFFFF; return; }
+            /* the step that meets the end: then as mix_voice turns there */
+            k = c->pos >= end ? 1 : (((end - c->pos) << 16) - c->frac + step - 1) / step;
+            t = c->frac + k * step;
+            c->pos += t >> 16; c->frac = t & 0xFFFF; n -= (int)k;
+            if (s->loop == 2) { c->dir = -1; c->pos = end - 1 - (c->pos - end) % s->llen; }
+            else if (s->loop) c->pos = s->lstart + (c->pos - s->lstart) % s->llen;
+            else c->on = 0;
+        } else {                                   /* back towards the loop's start */
+            u32 d = c->pos - s->lstart;
+            if (c->pos >= s->lstart && (t >> 16) <= d) { c->pos -= t >> 16; c->frac = t & 0xFFFF; return; }
+            k = c->pos < s->lstart ? 1 : (((d + 1) << 16) - c->frac + step - 1) / step;
+            c->frac = (c->frac + k * step) & 0xFFFF; n -= (int)k;
+            c->dir = 1; c->pos = s->lstart;
+        }
+    }
+}
+
 /* A voice's volume, 0..4096, with everything that makes it. */
 static int loudness(const Chan *c)
 {
@@ -1373,16 +1577,13 @@ static int loudness(const Chan *c)
  * the loudest again. */
 #define AUDIBLE 20
 
-static void mix(u8 *out, int n)
+/* The voices sounding into all[], and how loud each is to be mixed into
+ * loud[]: -1 for one only moved on (skip_voice), under half a step or
+ * crowded out.  Returns how many. */
+static int voices(Chan **all, int *loud)
 {
-    /* One channel at full volume is half the speaker's range for a
-     * 4-channel song, less for more channels, so they can add up. */
-    int i, k, m = 0, total = 0, cut = 0, hist[65];
-    int shift = T.nch <= 4 ? 13 : T.nch <= 16 ? 12 : 14, third = T.nch > 4 && T.nch <= 16;
+    int k, m = 0, total = 0, cut = 0, hist[65];
     int div = 4096 * (T.nch <= 4 ? 2 : T.nch <= 16 ? 3 : 4);
-    Chan *all[CHANS + VOICES];
-    int loud[CHANS + VOICES];
-
     for (k = 0; k < T.nch; k++) if (T.ch[k].on && T.ch[k].s && T.ch[k].s->len) all[m++] = &T.ch[k];
     if (T.fmt == F_IT) for (k = 0; k < VOICES; k++) if (s_bg[k].on && s_bg[k].s && s_bg[k].s->len) all[m++] = &s_bg[k];
     for (k = 0; k < m; k++) loud[k] = loudness(all[k]);
@@ -1395,10 +1596,46 @@ static void mix(u8 *out, int n)
         }
         cut = (k + 1) << 6;
     }
-    for (i = 0; i < n; i++) s_acc[i] = 0;
+    for (k = 0; k < m; k++) if (loud[k] * 256 < div || loud[k] < cut) loud[k] = -1;
+    return m;
+}
+
+static void mix(u8 *out, s16 *out16, int n)
+{
+    /* One channel at full volume is half the speaker's range for a
+     * 4-channel song, less for more channels, so they can add up. */
+    int i, k, m;
+    int shift = T.nch <= 4 ? 13 : T.nch <= 16 ? 12 : 14, third = T.nch > 4 && T.nch <= 16;
+    Chan *all[CHANS + VOICES];
+    int loud[CHANS + VOICES];
+
+    m = voices(all, loud);
+    for (i = 0; i < n << T.stereo; i++) s_acc[i] = 0;
     for (k = 0; k < m; k++) {
-        if (loud[k] * 256 < div || loud[k] < cut) skip_voice(all[k], n);   /* under half a step, or crowded out */
-        else mix_voice(all[k], n, loud[k]);
+        int v = loud[k], p = all[k]->fpan;
+        if (v < 0) skip_voice(all[k], n);
+        else if (!T.stereo) mix_voice(all[k], n, v, v);
+        else /* the side it is towards at v, the other less as it is further over */
+            mix_voice(all[k], n, p <= 128 ? v : v * (256 - p) >> 7, p >= 128 ? v : v * p >> 7);
+    }
+    if (T.stereo) {
+        /* MOD's channels are hard left and right, as the Amiga had them,
+         * which is tiring in headphones: each side takes a quarter of the
+         * other's, so they sit at 75/25. */
+        if (T.fmt == F_MOD)
+            for (i = 0; i < 2 * n; i += 2) {
+                s32 d = (s_acc[i] - s_acc[i + 1]) >> 2;
+                s_acc[i] -= d; s_acc[i + 1] += d;
+            }
+        n *= 2;                                        /* and on, as samples */
+    }
+    if (out16) {                                       /* 16 bits: 8 more of what the sum holds */
+        for (i = 0; i < n; i++) {
+            s32 v = s_acc[i] >> (shift - 8);
+            if (third) v = (s32)(((long long)v * 21845) >> 16);
+            out16[i] = (s16)(v > 32767 ? 32767 : v < -32768 ? -32768 : v);
+        }
+        return;
     }
     for (i = 0; i < n; i++) {
         s32 v = s_acc[i] >> shift;                     /* / div, without dividing */
@@ -1416,11 +1653,26 @@ static void fresh(u8 *data)
     for (i = 0; i < (int)sizeof T; i++) ((u8 *)&T)[i] = 0;
     for (i = 0; i < (int)sizeof R; i++) ((u8 *)&R)[i] = 0;
     for (i = 0; i < (int)sizeof s_bg; i++) ((u8 *)s_bg)[i] = 0;
-    for (i = 0; i < SAMPLES; i++) T.smp[i].gv = 64;
-    for (i = 0; i < INSTRS; i++) T.ins[i].gv = 64;
-    for (i = 0; i < CHANS; i++) T.ch[i].cvol = 64;
+    for (i = 0; i < SAMPLES; i++) { T.smp[i].gv = 64; T.smp[i].pan = -1; }
+    for (i = 0; i < INSTRS; i++) { T.ins[i].gv = 64; T.ins[i].pan = -1; }
+    for (i = 0; i < CHANS; i++) { T.ch[i].cvol = 64; T.ch[i].pan = T.ch[i].fpan = 128; T.ch[i].pval = 32; }
     R.d = data; R.pat = -1;
 }
+
+/* Its length, read beside the playing (tracker_length). */
+static u8 s_seen[256 * 256 / 8];         /* (order, row): played once */
+static struct {
+    int phase;                           /* 0 not begun; 1 to the loop; 2 to where it goes back to; 3 done */
+    int ord, row, speed, bpm, tord, trow;
+    int lrow[CHANS], ln[CHANS];          /* the pattern loops, as each channel keeps them */
+    u32 len, total, from;                /* samples so far; to the loop; where it goes back to */
+    int rpat, rrow; u32 rpos;            /* its own place in the score */
+    u8 mask[CHANS], last[CHANS][5];
+} W;
+
+/* What playing starts from, kept at loading: tracker_seek goes back by
+ * putting it all as it was and playing on without sound. */
+static struct { int speed, bpm, gvol; u8 cvol[CHANS]; s16 pan[CHANS]; } s_from;
 
 int tracker_load(u8 *data, u32 len, u32 room, int rate)
 {
@@ -1438,8 +1690,185 @@ int tracker_load(u8 *data, u32 len, u32 room, int rate)
     T.tick_len = T.rate * 5 / (T.bpm * 2);
     if (T.tick_len < 1) T.tick_len = 1;
     T.tick_left = 0;
-    for (i = 0; i < CHANS; i++) { T.ch[i].fade = 65536; T.ch[i].envval = 64; }
+    for (i = 0; i < CHANS; i++) { T.ch[i].fade = 65536; T.ch[i].envval = 64; T.ch[i].pval = 32; }
     T.playing = 1;
+    W.phase = 0;                         /* its length: read afresh (tracker_length) */
+    s_from.speed = T.speed; s_from.bpm = T.bpm; s_from.gvol = T.gvol;
+    for (i = 0; i < CHANS; i++) { s_from.cvol[i] = (u8)T.ch[i].cvol; s_from.pan[i] = (s16)(T.ch[i].fpan = T.ch[i].pan); }
+    return 1;
+}
+
+static void rewind_song(void)
+{
+    int i, k;
+    for (i = 0; i < CHANS; i++) {
+        for (k = 0; k < (int)sizeof T.ch[i]; k++) ((u8 *)&T.ch[i])[k] = 0;
+        T.ch[i].cvol = s_from.cvol[i]; T.ch[i].fade = 65536; T.ch[i].envval = 64;
+        T.ch[i].pan = T.ch[i].fpan = s_from.pan[i]; T.ch[i].pval = 32;
+    }
+    for (k = 0; k < (int)sizeof s_bg; k++) ((u8 *)s_bg)[k] = 0;
+    T.speed = s_from.speed; T.bpm = s_from.bpm; T.gvol = s_from.gvol;
+    T.tick = T.row = T.ord = 0;
+    T.next_row = T.next_ord = T.jump = T.pdelay = T.pdelay_n = 0;
+    T.tick_len = T.rate * 5 / (T.bpm * 2);
+    if (T.tick_len < 1) T.tick_len = 1;
+    T.tick_left = 0; T.played = 0; T.ended = 0; T.playing = 1;
+    R.pat = -1;
+}
+
+/* Played on without sound to there: each voice moved as mixing would
+ * move it (move_voice), and the ones mixing would only move on, under
+ * half a step or crowded out, moved on as it does (skip_voice). */
+void tracker_seek(u32 samples)
+{
+    if (samples < T.played) rewind_song();
+    while (T.played < samples && !T.ended) {
+        int take, k, m, loud[CHANS + VOICES];
+        Chan *all[CHANS + VOICES];
+        if (T.tick_left == 0) {
+            tick();
+            if (T.ended) break;
+            T.tick_left = T.tick_len;
+        }
+        take = T.tick_left;
+        if (take > 2048 >> T.stereo) take = 2048 >> T.stereo;
+        if ((u32)take > samples - T.played) take = (int)(samples - T.played);
+        m = voices(all, loud);
+        for (k = 0; k < m; k++) {
+            if (loud[k] < 0) skip_voice(all[k], take);
+            else move_voice(all[k], take);
+        }
+        T.tick_left -= take;
+        T.played += (u32)take;
+    }
+}
+
+/* As tracker_seek, a piece at a time: at most `most` samples nearer to
+ * there a call, so a far jump never holds the machine (or runs the player
+ * past its time).  1 once there. */
+int tracker_seek_some(u32 samples, u32 most)
+{
+    if (samples < T.played) rewind_song();
+    if (samples - T.played <= most) { tracker_seek(samples); return 1; }
+    tracker_seek(T.played + most);
+    return T.ended;
+}
+
+/* How long the song is: its score read through once, as tick() and
+ * row_start() would play it, but only what moves time on -- speed, tempo
+ * and its slides, jumps, breaks, pattern loops and delays; no notes, no
+ * mixing.  The song is over when it comes back to a row it has played
+ * (its loop; the rows a pattern loop plays again do not count) or to its
+ * end.  Then, if the loop does not go back to the start, read again to
+ * the row it goes back to, for that row's time.  A few rows at a time
+ * (tracker_length), beside the playing: the score's reader is the
+ * playing's, so its place is swapped in and out. */
+
+static void walk_from(void)
+{
+    int i;
+    W.ord = W.row = 0; W.speed = s_from.speed; W.bpm = s_from.bpm; W.len = 0;
+    for (i = 0; i < (int)sizeof s_seen; i++) s_seen[i] = 0;
+    for (i = 0; i < CHANS; i++) W.lrow[i] = W.ln[i] = 0;
+    W.rpat = -1;
+}
+
+/* One row: 0 on, 1 the end (no loop), 2 back to a row played (W.tord,
+ * W.trow), 3 at the row asked for (phase 2). */
+static int walk_row(void)
+{
+    int pat, jump = 0, nord = 0, nrow = 0, pd = 0, pass, t, bit, ns = 0, i, slide[CHANS];
+    if (W.ord >= T.nord) { W.ord = T.restart; W.row = 0; }
+    pat = T.order[W.ord];
+    if (pat >= T.npat) return 1;
+    if (W.row >= T.rows[pat]) W.row = 0;
+    if (W.phase == 2 && W.ord == W.tord && W.row == W.trow) return 3;
+    bit = W.ord * 256 + W.row;
+    if (s_seen[bit >> 3] & (1 << (bit & 7))) { W.tord = W.ord; W.trow = W.row; return 2; }
+    s_seen[bit >> 3] |= (u8)(1 << (bit & 7));
+    read_row(pat, W.row);
+    for (i = 0; i < T.nch; i++) {
+        int eff = s_row[i].eff, par = s_row[i].par;
+        switch (eff) {
+        case 0xB: nord = par; nrow = 0; jump = 1; break;
+        case 0xD: if (!jump) nord = W.ord + 1;
+                  nrow = (par >> 4) * 10 + (par & 15); jump = 1; break;
+        case E_BREAK: if (!jump) nord = W.ord + 1;
+                      nrow = par; jump = 1; break;
+        case 0xE:
+            if ((par >> 4) == 0xE) pd = par & 15;
+            else if ((par >> 4) == 0x6) {
+                if (!(par & 15)) W.lrow[i] = W.row;
+                else {
+                    if (!W.ln[i]) W.ln[i] = par & 15; else W.ln[i]--;
+                    if (W.ln[i]) {                                /* played again: not a return */
+                        int r;
+                        for (r = W.lrow[i]; r <= W.row; r++) { bit = W.ord * 256 + r; s_seen[bit >> 3] &= (u8)~(1 << (bit & 7)); }
+                        nrow = W.lrow[i]; nord = W.ord; jump = 2;
+                    }
+                }
+            }
+            break;
+        case 0xF: if (par) { if (par < 0x20) W.speed = par; else W.bpm = par < 32 ? 32 : par; } break;
+        case E_SPEED: W.speed = par; break;
+        case E_TEMPO: if (par >= 0x20) W.bpm = par;
+                      else if (T.fmt == F_IT) slide[ns++] = (par >> 4) ? (par & 15) : -(par & 15);   /* T0x down, T1x up */
+                      break;
+        }
+    }
+    if (!ns) {                                                    /* the tempo holds: the row at once */
+        u32 tl = (u32)(T.rate * 5 / (W.bpm * 2));
+        W.len += (tl ? tl : 1) * (u32)(W.speed ? W.speed : 1) * (u32)(pd + 1);
+    } else
+        for (pass = 0; pass <= pd; pass++)
+            for (t = 0; t < (W.speed ? W.speed : 1); t++) {
+                u32 tl;
+                if (t)                                            /* each tick but the first */
+                    for (i = 0; i < ns; i++) { int b = W.bpm + slide[i]; W.bpm = b < 32 ? 32 : b > 255 ? 255 : b; }
+                tl = (u32)(T.rate * 5 / (W.bpm * 2));
+                W.len += tl ? tl : 1;
+            }
+    if (jump) { W.ord = nord; W.row = nrow; }
+    else if (++W.row >= T.rows[T.order[W.ord]]) { W.row = 0; W.ord++; }
+    return 0;
+}
+
+static void swap_reader(u8 *mask, u8 (*last)[5])  /* R's IT memories and the other's, swapped */
+{
+    int i, k;
+    for (i = 0; i < CHANS; i++) {
+        u8 m = R.mask[i]; R.mask[i] = mask[i]; mask[i] = m;
+        for (k = 0; k < 5; k++) { u8 v = R.last[i][k]; R.last[i][k] = last[i][k]; last[i][k] = v; }
+    }
+}
+
+int tracker_length(int rows, u32 *len, u32 *loop_from)
+{
+    static Note keep_row[CHANS];
+    int keep_pat = R.pat, keep_rrow = R.row, i, r;
+    u32 keep_pos = R.pos;
+    if (W.phase == 3) { *len = W.total; *loop_from = W.from; return 1; }
+    if (!T.playing) return 0;
+    for (i = 0; i < CHANS; i++) keep_row[i] = s_row[i];   /* the playing's row and place, put aside */
+    swap_reader(W.mask, W.last);
+    if (!W.phase) { walk_from(); W.phase = 1; }
+    R.pat = W.rpat; R.row = W.rrow; R.pos = W.rpos;
+    while (rows-- > 0) {
+        r = walk_row();
+        if (!r && W.len > (u32)T.rate * 7200u) { W.total = 0; W.from = 0xFFFFFFFFu; W.phase = 3; break; }   /* past two hours: not said */
+        if (!r) continue;
+        if (W.phase == 2) { W.from = W.len; W.phase = 3; break; }
+        W.total = W.len;
+        if (r == 1 || (W.tord == 0 && W.trow == 0)) { W.from = r == 1 ? 0xFFFFFFFFu : 0; W.phase = 3; break; }
+        walk_from(); W.phase = 2;        /* read again, to the row it goes back to */
+        R.pat = -1;
+    }
+    W.rpat = R.pat; W.rrow = R.row; W.rpos = R.pos;
+    swap_reader(W.mask, W.last);         /* and the playing's back */
+    for (i = 0; i < CHANS; i++) s_row[i] = keep_row[i];
+    R.pat = keep_pat; R.row = keep_rrow; R.pos = keep_pos;
+    if (W.phase != 3) return 0;
+    *len = W.total; *loop_from = W.from;
     return 1;
 }
 
@@ -1452,9 +1881,9 @@ void tracker_rate(int rate)
     if (T.tick_left > T.tick_len) T.tick_left = T.tick_len;
 }
 
-/* n samples of the song into out.  Returns how many it made: fewer than
- * n once the song has ended. */
-int tracker_render(u8 *out, int n)
+/* n samples of the song into out (8 bits) or out16.  Returns how many it
+ * made: fewer than n once the song has ended. */
+static int render(u8 *out, s16 *out16, int n)
 {
     int done = 0;
     while (done < n && !T.ended) {
@@ -1466,14 +1895,18 @@ int tracker_render(u8 *out, int n)
         }
         take = T.tick_left;
         if (take > n - done) take = n - done;
-        if (take > 2048) take = 2048;
-        mix(out + done, take);
+        if (take > 2048 >> T.stereo) take = 2048 >> T.stereo;
+        mix(out ? out + (done << T.stereo) : 0, out16 ? out16 + (done << T.stereo) : 0, take);
         done += take;
         T.tick_left -= take;
         T.played += (u32)take;
     }
     return done;
 }
+
+int tracker_render(u8 *out, int n) { return render(out, 0, n); }
+void tracker_stereo(int on) { T.stereo = on ? 1 : 0; }
+int tracker_render16(s16 *out, int n) { return render(0, out, n); }
 
 const char *tracker_title(void) { return T.title; }
 const char *tracker_kind(void)  { return T.fmt == F_IT ? "IT" : T.fmt == F_S3M ? "S3M" : T.fmt == F_XM ? "XM" : "MOD"; }

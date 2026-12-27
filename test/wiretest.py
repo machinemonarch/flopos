@@ -7,6 +7,8 @@ in or out is the serial line, which is exactly the thing being tested.
 import os, re, subprocess, sys, time
 
 img = sys.argv[1] if len(sys.argv) > 1 else "dist/flopos.img"
+# Words to say after the riddle, one per argument (default: disk).
+words = sys.argv[2:] or ["disk"]
 
 qemu = subprocess.Popen(
     ["qemu-system-i386", "-machine", "pc", "-cpu", "pentium", "-m", "16",
@@ -60,7 +62,7 @@ try:
 
     # Every boot stops at the wizard's riddle first.  Any answer will do,
     # and the way into the shell takes a few seconds.
-    for cmd, wait in [("a turnip\r", 6.0), ("disk\r", 2.0)]:
+    for cmd, wait in [("a turnip\r", 6.0)] + [(w + "\r", 2.0) for w in words]:
         send(cmd)
         reply = read_all(wait)
         print("\n--- after sending %r ---" % cmd)

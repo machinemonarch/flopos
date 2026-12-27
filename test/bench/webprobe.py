@@ -13,7 +13,7 @@ sends back what it found.  A feature counts as there when its interface is
 and most of its members are.
 Writes build/webprobe/report.txt: the features missing, ranked by how many
 of the scoreboard's sites use them (their scripts, fetched by
-test/sites/corpus.py into ~/.cache/flopos-corpus), with each one's
+test/sites/sitescripts.py into ~/.cache/flopos-corpus), with each one's
 Baseline status and how many of its keys browzer lacks.
 """
 import json, os, re, subprocess, sys, urllib.request
@@ -44,7 +44,7 @@ def main():
     got_path = os.path.join(OUT, "got.txt")
     if "--again" not in sys.argv:                 # --again: rank the last probe's answers, no emulator
         if os.path.exists(got_path): os.remove(got_path)
-        r = subprocess.run([sys.executable, os.path.join(ROOT, "test", "bench", "run.py"), img, os.path.join(OUT, "run"),
+        r = subprocess.run([sys.executable, os.path.join(ROOT, "test", "bench", "bench.py"), img, os.path.join(OUT, "run"),
                             "js/probe", r"key:j=>probe: (done|failed)"], capture_output=True, text=True)
         if not os.path.exists(got_path): sys.exit("FAILED  the probe sent nothing back\n" + r.stdout[-600:])
     got = open(got_path).read().strip()

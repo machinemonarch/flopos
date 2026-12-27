@@ -18,22 +18,36 @@ OUTPUT_FORMAT("binary")
 ENTRY(_start16)
 
 KERNEL_HIGH = 0x00100000;
+LOWBSS_ROOM = 0x00000D40;                /* the boot unpacker's work area: 3,364 bytes today */
 
 SECTIONS
 {
     . = 0x00010000;
 
-    .stub16 : { *(.stub16) }
+    .stub16 : { KEEP(*(.stub16)) }
 
     /* The real-mode thunk and its scratch, kept at the front on purpose.
      * They are reached through 16-bit selectors based at 0x10000 with a
      * 64K limit, so they have to be inside the first 64K of the image.
      * The ASSERT below is what stops that becoming a mystery later. */
-    .lowtext : { *(.lowtext) }
-    .lowdata : { *(.lowdata) *(.lowbss) }
+    .lowtext : { KEEP(*(.lowtext)) }
+    .lowdata : { KEEP(*(.lowdata)) }
     . = ALIGN(16);
     _low_end = .;
     _high_lma = .;                       /* where the high part is in the image */
+
+    /* The boot unpacker's work area (the second copy of inflate.c, which
+     * start.S unpacks the high part with): 3 KB of memory it needs cleared,
+     * and nothing the floppy has to carry.  It lies right under Saffran's
+     * picture, low memory the kernel's file never reaches (the ASSERT below
+     * keeps even an unpacked image clear of it), and is used once, before
+     * anything else runs.  start.S clears it before the unpacker starts. */
+    .lowbss 0x00080000 - LOWBSS_ROOM (NOLOAD) : {
+        _lowbss_start = .;
+        KEEP(*(.lowbss))
+        . = ALIGN(4);
+        _lowbss_end = .;
+    }
 
     . = KERNEL_HIGH;
     _high_start = .;
@@ -41,9 +55,11 @@ SECTIONS
      * it sits in the image, so one straight copy puts each in its place.
      * Left to itself the linker packs the image tighter than the running
      * layout (alignment gaps differ) and skews everything after .text. */
-    .text KERNEL_HIGH : AT(_high_lma) { *(.text) *(.text.*) }
+    .text KERNEL_HIGH : AT(_high_lma) { *(.text .text.*) }
     .rodata : AT(_high_lma + (ADDR(.rodata) - KERNEL_HIGH)) { *(.rodata) *(.rodata.*) }
-    .data   : AT(_high_lma + (ADDR(.data) - KERNEL_HIGH)) { *(.data) *(.data.*) }
+    /* Padded to 16 inside the section, so the image ends where _high_end
+     * says: start.S checks the unpacked size against it. */
+    .data   : AT(_high_lma + (ADDR(.data) - KERNEL_HIGH)) { *(.data) *(.data.*) . = ALIGN(16); }
 
     . = ALIGN(16);
     _high_end = .;
@@ -55,8 +71,11 @@ SECTIONS
     . = ALIGN(16);
     _bss_end = .;
 
-    ASSERT(_high_lma + (_high_end - _high_start) <= 0x00080000,
-           "the kernel image is too big to load below Saffran's picture at 0x80000")
+    ASSERT(_high_lma + (_high_end - _high_start) <= 0x00080000 - LOWBSS_ROOM,
+           "the kernel image is too big to load below the boot unpacker's work area and Saffran's picture at 0x80000")
+
+    ASSERT(_lowbss_end <= 0x00080000,
+           "the boot unpacker's work area has outgrown LOWBSS_ROOM (linker.ld): give it more")
 
     ASSERT(ADDR(.rodata) - LOADADDR(.rodata) == ADDR(.text) - LOADADDR(.text) &&
            ADDR(.data) - LOADADDR(.data) == ADDR(.text) - LOADADDR(.text),

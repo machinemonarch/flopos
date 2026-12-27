@@ -41,9 +41,11 @@
 #define HOLD_MS     900                  /* the last line, before fading    */
 #define BAR_Y       198
 #define BAR_FROM    160                  /* the boot sector's half          */
-#define BOOT_STEPS  19                   /* lines in a full boot            */
+#define BOOT_STEPS  20                   /* lines in a full boot            */
 
-typedef struct { char text[60]; char result[28]; } BootLine;
+/* x: where the text starts, further left for a line that would pass the
+ * edge; own: its result is on the row underneath. */
+typedef struct { char text[60]; char result[36]; int x, own; } BootLine;
 
 static BootLine s_line[LINES_SHOWN];
 static int      s_n;                     /* lines so far, all of them       */
@@ -102,14 +104,19 @@ static void draw_noodler(u8 *buf, int x, int y, u32 t)
 static BootLine *line_at(int k) { return &s_line[k % LINES_SHOWN]; }
 
 /* typed: how much of the newest line is showing.  The newest line is the
- * step under way; the ones above it are done. */
+ * step under way; the ones above it are done.  A result that does not fit
+ * after its line takes the row underneath, and the oldest lines make room:
+ * never more than LINES_SHOWN rows. */
 static void frame(int typed, int noodling)
 {
-    int first = s_n > LINES_SHOWN ? s_n - LINES_SHOWN : 0, k, y = LINE_Y0;
+    int first = s_n > LINES_SHOWN ? s_n - LINES_SHOWN : 0, k, y = LINE_Y0, rows = 0;
     int done = s_full ? BOOT_STEPS : (s_n > 0 ? s_n - 1 : 0);
     int bar = BAR_FROM + ((SCR_W - BAR_FROM) * done) / BOOT_STEPS;
 
     memcpy32(g_back, s_pic, SCR_PIX / 4);
+
+    for (k = first; k < s_n; k++) rows += 1 + line_at(k)->own;
+    for (; rows > LINES_SHOWN; first++) rows -= 1 + line_at(first)->own;
 
     for (k = first; k < s_n; k++, y += LINE_STEP) {
         BootLine *L = line_at(k);
@@ -124,16 +131,14 @@ static void frame(int typed, int noodling)
             partial[i] = 0;
             t = partial;
         }
-        draw_text_outline(g_back, TEXT_X, y, t, newest ? SPL_TEXT : SPL_DIM, SPL_SHADOW);
+        draw_text_outline(g_back, L->x, y, t, newest ? SPL_TEXT : SPL_DIM, SPL_SHADOW);
 
         if (L->result[0]) {
-            int w = text_width(L->result), x = RESULT_R - w;
-            int after = TEXT_X + text_width(L->text) + 6;
-            if (x < after) x = after;
-            draw_text_outline(g_back, x, y, L->result,
+            y += L->own * LINE_STEP;
+            draw_text_outline(g_back, RESULT_R - text_width(L->result), y, L->result,
                               newest ? SPL_WHITE : SPL_DIM, SPL_SHADOW);
         } else if (newest && noodling) {
-            int nx = TEXT_X + text_width(t) + 4 + ARM_SEGS * ARM_STEP;
+            int nx = L->x + text_width(t) + 4 + ARM_SEGS * ARM_STEP;
             if (nx > SCR_W - 4 - ARM_SEGS * ARM_STEP)
                 nx = SCR_W - 4 - ARM_SEGS * ARM_STEP;
             draw_noodler(g_back, nx, y, ms_now());
@@ -180,19 +185,20 @@ void boot_begin(void)
     memcpy32(s_pic, g_back, SCR_PIX / 4);
 }
 
-void boot_step(const char *fmt, ...)
+static void step_line(const char *t, int n)
 {
-    __builtin_va_list ap;
     BootLine *L;
-    int len, typed;
+    int len, typed, i;
 
     if (s_n > 0) wait_ms(AFTER_MS, 0);   /* let the last result land       */
 
     L = line_at(s_n++);
-    __builtin_va_start(ap, fmt);
-    fmt_vstr(L->text, sizeof L->text, fmt, ap);
-    __builtin_va_end(ap);
+    for (i = 0; i < n && i < (int)sizeof L->text - 1; i++) L->text[i] = t[i];
+    L->text[i] = 0;
     L->result[0] = 0;
+    L->own = 0;
+    L->x = SCR_W - 2 - text_width(L->text);
+    if (L->x > TEXT_X) L->x = TEXT_X;
     if (serial_present()) serial_printf("[boot] %s\n", L->text);
 
     len = strlen8(L->text);
@@ -202,6 +208,44 @@ void boot_step(const char *fmt, ...)
         while ((s32)(until - ms_now()) > 0 && !interrupted()) { }
     }
     frame(-1, 1);                        /* whole, while the step runs     */
+}
+
+/* A step too wide for the screen goes on over more lines, broken after a
+ * comma where one fits, else at a space; its result lands on the last. */
+void boot_step(const char *fmt, ...)
+{
+    __builtin_va_list ap;
+    char all[120];
+    const char *p = all;
+    int fit = (SCR_W - 2 - TEXT_X + 1) / (text_width("a") + 1);
+
+    __builtin_va_start(ap, fmt);
+    fmt_vstr(all, sizeof all, fmt, ap);
+    __builtin_va_end(ap);
+    for (;;) {
+        int n = strlen8(p), cut = n, i, space = 0, comma = 0;
+        if (n > fit) {
+            for (i = 1; i <= fit; i++)
+                if (p[i] == ' ') { space = i; if (p[i - 1] == ',') comma = i; }
+            cut = comma ? comma : space ? space : fit;
+        }
+        step_line(p, cut);
+        p += cut;
+        while (*p == ' ') p++;
+        if (!*p) return;
+    }
+}
+
+/* A long step that works in pieces (the wizard writing his riddle) calls
+ * this between them: the noodler keeps moving, a frame every 50 ms at
+ * most, so the step gets the rest of the machine.  Nothing once a key has
+ * hurried the narration along. */
+void boot_breathe(void)
+{
+    static u32 next;
+    if (interrupted() || (s32)(ms_now() - next) < 0) return;
+    next = ms_now() + 50;
+    frame(-1, 1);
 }
 
 void boot_result(const char *fmt, ...)
@@ -214,6 +258,7 @@ void boot_result(const char *fmt, ...)
     __builtin_va_start(ap, fmt);
     fmt_vstr(L->result, sizeof L->result, fmt, ap);
     __builtin_va_end(ap);
+    L->own = L->x + text_width(L->text) + 6 + text_width(L->result) > RESULT_R;
     if (serial_present()) serial_printf("[boot]   %s\n", L->result);
     frame(-1, 0);
 }
@@ -244,6 +289,7 @@ void leave_load(void)
 
 int leave_begin(void)
 {
+    breathe_stop();                      /* the last writes draw no shell frames over the goodbye */
     if (!s_ozzy || !s_pic) return 0;
     vga_go_small();
     memcpy32(s_pic, s_ozzy + 768, SCR_PIX / 4);

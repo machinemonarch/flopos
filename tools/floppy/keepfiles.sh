@@ -7,8 +7,8 @@
 # an empty folder to work in, which is left holding a copy of everything
 # that was carried (the caller removes it once the floppy is verified).
 #
-#   - the journal, the settings and the bookmarks, where the new image
-#     keeps them at the same size;
+#   - the journal, the settings, the bookmarks and owl's places in books,
+#     where the new image keeps them at the same size;
 #   - everything in the INVENTORY folder, folders and all;
 #   - from floppies older than the inventory: the documents WRITE1.MD to
 #     WRITE8.MD that have something in them, which go into the inventory
@@ -25,7 +25,7 @@ OLD="$1"; NEW="$2"; DIR="$3"
 [ -z "$(ls -A "$DIR")" ] || { echo "keepfiles: $DIR is not empty" >&2; exit 2; }
 export MTOOLS_SKIP_CHECK=1
 
-for f in JOURNAL.TXT STATE.BIN BOOKMARK.TXT SITES.TXT; do
+for f in JOURNAL.TXT STATE.BIN BOOKMARK.TXT SITES.TXT OWL.TXT; do
     if mcopy -n -i "$OLD" "::$f" "$DIR/$f" 2>/dev/null; then
         want=$( { mcopy -n -i "$NEW" "::$f" - 2>/dev/null || true; } | wc -c)
         have=$(stat -c%s "$DIR/$f")

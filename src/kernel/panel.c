@@ -9,10 +9,10 @@
  *
  * The chip can do it anyway.  Its flat-panel register file is reached
  * through an index at 0x3D0 and data at 0x3D1, and two registers in it
- * turn graphics expansion on:
+ * turn graphics expansion on (data sheet rev. 1.5, 15-30 to 15-35):
  *
- *      FR40   0x07 -> 0x3F
- *      FR48   0x13 -> 0x1F
+ *      FR40 bit 5   stretch across
+ *      FR48 bit 2   repeat lines, to stretch down
  *
  * with FR41, FR4D and FR4E carrying setup that is written either way.
  *
@@ -22,9 +22,10 @@
  * facts about a C&T chip, not his program.  None of his code is here; this
  * is written from scratch and works differently, because it can.  VEXP
  * needed a memory-resident program to keep the settings, since the video
- * BIOS rewrites these registers on every mode change.  FLOPOS sets mode 13h
- * once, in the boot sector, and never changes mode again -- so it simply
- * sets them afterwards and they stay put.
+ * BIOS rewrites these registers on every mode change.  FLOPOS sets them
+ * after each of its own.  The boot sector sets FR4D, FR48 and FR40 right
+ * after its mode 13h, so Saffran fills the glass from the start, and
+ * leaves what they held at 0x50D, behind an E4h at 0x50C.
  *
  * Nothing here assumes the chip is present.  The old values are read back
  * and kept, so this is always reversible, and if the register file does not
@@ -51,6 +52,10 @@ static const u8 s_regs[] = {
 /* Expansion on, graphics only.  The font-stretch variant sets FR48 to 0x17
  * instead, which matters for text modes; FLOPOS has no text mode. */
 static const u8 s_wide[NREGS] = { 0x3F, 0x07, 0x1F, 0x40, 0x3F };
+
+/* What the boot sector left (boot.S, hdboot.S): E4h, then what FR4D, FR48
+ * and FR40 held before it stretched them: s_regs[3], [2] and [0]. */
+#define BOOT_WIDE  ((volatile u8 *)0x50C)
 
 static u8 s_saved[NREGS];
 static u8 s_lit[16];                     /* FR00-FR0F while the glass was lit */
@@ -88,6 +93,16 @@ void panel_init(void)
 
     s_present = !all_ff;
     s_on = 0;
+    /* Stretched already by the boot sector, if its mark is there (only
+     * ever on a 65550): then what the three held before is its note, for
+     * `wide` to go back to.  The mark is wiped; one left by an earlier
+     * start would hold the same anyway, what this video BIOS sets for 13h. */
+    if (BOOT_WIDE[0] == 0xE4) {
+        s_saved[3] = BOOT_WIDE[1];
+        s_saved[2] = BOOT_WIDE[2];
+        s_saved[0] = BOOT_WIDE[3];
+        BOOT_WIDE[0] = 0;
+    }
     /* At this moment the panel is known to be lit -- Saffran is on it --
      * so what its power and output registers hold now is what "on" looks
      * like.  panel_wake() compares against it. */

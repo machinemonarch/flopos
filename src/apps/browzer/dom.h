@@ -113,10 +113,13 @@ int   script_click(Page *pg, int link);  /* 1 if a script took the click   */
 int   script_submit(Page *pg, int form); /* 1 if a script stopped it       */
 void  script_changed(Page *pg, int field);
 int   script_site_on(const char *host);
-void  script_site_toggle(Page *pg);
+int   script_site_toggle(Page *pg);      /* 0: SITES.TXT has no room left */
 int   script_state(void);             /* 0 no scripts, 1 some not run, 2 this site's run */
 const char *script_go(void);          /* where a script asked to go, once */
 const char *script_note(void);           /* "3 scripts, none of them run." */
+int   script_busy(void);                 /* the page's scripts have the script room now */
+void  script_room_gone(void);            /* its memory was borrowed for a big file: loaded afresh next time */
+int   media_room_free(void);             /* browzer.c: 0 while a big song plays from the room's memory */
 extern int g_dom_dirty;                  /* scripts changed the page        */
 
 /* web.c, for the parts above */

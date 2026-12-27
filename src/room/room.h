@@ -2,11 +2,14 @@
  * room.h -- the script room, as the kernel, browzer and the room itself
  * see it.  (Included by all three: keep it to plain numbers.)
  *
- * The room is 4 MB of its own, apart from browzer's 8 MB, mapped in 4 KB
+ * The room is 7 MB of its own, apart from the apps' 12 MB, mapped in 4 KB
  * pages so each part can be locked as it should be:
  *
  *   ROOM_BASE          the engine's code and constants: read-only
  *   then               its variables, then the heap the scripts use
+ *   ROOM_SONG          1 MB that is not the room's: the music player's, for
+ *                      a song too big for its own memory (not there, seen
+ *                      from the room)
  *   ROOM_GAP1          a page that is not there (the stack's floor)
  *   ROOM_STACK         256 KB of stack
  *   ROOM_GAP2          a page that is not there
@@ -22,7 +25,7 @@
 #define ROOM_H
 
 #define ROOM_BASE   0x01800000u          /* 24 MB: above the apps' 12 MB      */
-#define ROOM_SIZE   0x00700000u          /* 7 MB: a 32 MB machine's top megabyte left alone */
+#define ROOM_SIZE   0x00700000u          /* 7 MB: a 32 MB machine's top megabyte is the music player's to borrow */
 #define ROOM_END    (ROOM_BASE + ROOM_SIZE)
 #define ROOM_MAIL_SIZE 0x10000u
 #define ROOM_MAIL   (ROOM_END - ROOM_MAIL_SIZE)
@@ -30,7 +33,9 @@
 #define ROOM_STACK_SIZE 0x40000u
 #define ROOM_STACK  (ROOM_GAP2 - ROOM_STACK_SIZE)
 #define ROOM_GAP1   (ROOM_STACK - 0x1000u)
-#define ROOM_VERSION 2
+#define ROOM_SONG_SIZE 0x100000u
+#define ROOM_SONG   (ROOM_GAP1 - ROOM_SONG_SIZE)   /* the heap ends here */
+#define ROOM_VERSION 3
 
 typedef struct {
     char magic[8];                       /* "FLOPROOM"                      */

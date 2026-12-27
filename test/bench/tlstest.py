@@ -21,8 +21,14 @@ of IMAGE that trusts that authority, and starts these servers:
   18456  TLS 1.2 that insists on one: the same page
   18457  a site certificate not allowed to sign: refused
   18458  an authority in the chain that is not for websites: refused
+  18459  TLS 1.3 that forgets its tickets (a new server for each
+         connection): the next connection is a full handshake again
+  18460  a certificate changed after it was signed, its key and signature
+         those of one already let in many times: refused all the same
+And browzer left (q, then y) and started again: 18446 goes on from its
+ticket (the wire says "resumed"), 18459 cannot, and both pages come.
 (Ports high enough that nothing else on the PC uses them: 8443 is often a
-tunnel's.)  Then run.py fetches each and prints ok or FAILED, one line each.
+tunnel's.)  Then bench.py fetches each and prints ok or FAILED, one line each.
 Needs openssl and mtools.
 """
 import os, signal, socket, subprocess, sys, time
@@ -60,13 +66,22 @@ while True:
     time.sleep(0.5); p.kill(); p.wait()
 '''
 
+# A new server for each connection, so each its own ticket keys: a ticket
+# from the last is not taken, and the handshake is a full one.
+FORGET = r'''
+import subprocess, sys
+while True:
+    subprocess.run(["openssl", "s_server", "-accept", "18459", "-tls1_3", "-naccept", "1", "-www",
+                    "-cert", sys.argv[1], "-key", sys.argv[2]], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
+'''
+
 def sh(*cmd): subprocess.run(cmd, check=True, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL)
 
 def main():
     if len(sys.argv) < 3: sys.exit(__doc__)
     img, wd = os.path.abspath(sys.argv[1]), sys.argv[2]
     os.makedirs(wd, exist_ok=True); os.chdir(wd)
-    for port in range(18443, 18459):                 # another program on one would answer in its place
+    for port in range(18443, 18461):                 # another program on one would answer in its place
         with socket.socket() as c:
             if not c.connect_ex(("127.0.0.1", port)): sys.exit("FAILED  port %d is in use by another program" % port)
     sh("openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", "ca.key", "-out", "ca.pem", "-days", "30",
@@ -88,10 +103,16 @@ def main():
        "-out", "mid.pem", "-days", "30", "-extfile", "mid.cnf")
     sh("openssl", "x509", "-req", "-in", "rsa.csr", "-CA", "mid.pem", "-CAkey", "mid.key", "-CAcreateserial",
        "-out", "viamid.pem", "-days", "30", "-extfile", "ext.cnf")
+    sh("openssl", "x509", "-in", "rsa.pem", "-outform", "der", "-out", "rsa.der")
+    der = open("rsa.der", "rb").read()
+    at = der.index(b"10.0.2.2")                      # the subject's name; the name the site is checked by comes later
+    open("forged.der", "wb").write(der[:at] + b"10.0.2.3" + der[at + 8:])
+    sh("openssl", "x509", "-inform", "der", "-in", "forged.der", "-out", "forged.pem")
     sys.path.insert(0, HERE); import testca
     testca.image(img, "test.img", ca="ca.pem")     # the floppy's own roots, and this authority
     open("noems.py", "w").write(NOEMS)
     open("keyupd.py", "w").write(KEYUPD)
+    open("forget.py", "w").write(FORGET)
     srv = lambda port, *a: subprocess.Popen(["openssl", "s_server", "-accept", str(port), "-www"] + list(a),
                                             stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)
     procs = [srv(18443, "-tls1_2", "-cert", "rsa.pem", "-key", "rsa.key", "-cipher", "ECDHE-RSA-CHACHA20-POLY1305", "-groups", "X25519", "-sigalgs", "RSA+SHA256"),
@@ -109,7 +130,9 @@ def main():
              srv(18456, "-tls1_2", "-cert", "rsa.pem", "-key", "rsa.key", "-Verify", "1"),
              srv(18457, "-tls1_3", "-cert", "nosign.pem", "-key", "rsa.key"),
              srv(18458, "-tls1_3", "-cert", "viamid.pem", "-key", "rsa.key", "-cert_chain", "mid.pem"),
-             subprocess.Popen([sys.executable, "-I", "keyupd.py", "rsa.pem", "rsa.key"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)]
+             srv(18460, "-tls1_3", "-cert", "forged.pem", "-key", "rsa.key"),
+             subprocess.Popen([sys.executable, "-I", "keyupd.py", "rsa.pem", "rsa.key"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True),
+             subprocess.Popen([sys.executable, "-I", "forget.py", "rsa.pem", "rsa.key"], stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, start_new_session=True)]
     time.sleep(1)
     try:
         steps = ["https://10.0.2.2:%d/=>%s" % (p, w) for p, w in
@@ -121,8 +144,15 @@ def main():
                   (18453, r"moved its key on, and ours(.|\n)*: key update"),
                   (18454, r"\[web\] 200"), (18455, r"wants a certificate from us(.|\n)*not on the list"),
                   (18456, r"wants a certificate from us(.|\n)*not on the list"),
-                  (18457, r"not allowed to sign"), (18458, r"nobody this machine trusts vouches"))]
-        subprocess.run([sys.executable, os.path.join(HERE, "run.py"), "test.img", "out"] + sys.argv[3:] + steps)
+                  (18457, r"not allowed to sign"), (18458, r"nobody this machine trusts vouches"),
+                  (18459, r"\[tls\] 10\.0\.2\.2: (?![^\n]*resumed)[^\n]*handshake"),
+                  (18460, r"does not check out"), (18446, r"\[web\] 200"), (18460, r"does not check out"))]
+        # browzer left and started again: one ticket taken, one not.
+        full = r"\[tls\] 10\.0\.2\.2: (?![^\n]*resumed)[^\n]*handshake"
+        steps += ["key:q", "key:y",
+                  r"type:browzer https://10.0.2.2:18446/\n=>\[tls\] 10\.0\.2\.2: [^\n]*resumed(.|\n)*\[web\] 200",
+                  "https://10.0.2.2:18459/=>" + full + r"(.|\n)*\[web\] 200"]
+        subprocess.run([sys.executable, os.path.join(HERE, "bench.py"), "test.img", "out"] + sys.argv[3:] + steps)
     finally:
         for p in procs:                  # each with whatever it started (the KeyUpdate helper's openssl)
             try: os.killpg(p.pid, signal.SIGTERM)

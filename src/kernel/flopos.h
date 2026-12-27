@@ -133,6 +133,7 @@ static inline int ch_from_latin1(unsigned cp)
 }
 
 extern const u8 g_font5x8[FONT_GLYPHS][5];
+extern const u8 g_font4x6[FONT_GLYPHS][4];
 extern const u8 g_latin_slot[96];        /* Latin-1 (A0..FF) -> slot, 0 none */
 extern const u16 g_wide_code[WIDE_COUNT]; /* wide characters the font has   */
 extern const u16 g_wide_slot[WIDE_COUNT]; /* and where each is drawn        */
@@ -143,6 +144,7 @@ extern const u16 g_wide_slot[WIDE_COUNT]; /* and where each is drawn        */
 int    bidi_order(const u16 *ch, int n, u16 *order);
 int    bidi_mirror(int c);
 int    glyph_wide(int c);                /* slot, or '?''s if there is none */
+int    hangul_rows(int c, u16 out[11]);  /* a Korean letter, 7x11 (draw.c); 0 if c is none */
 
 /* Character code -> glyph slot, for everything the font can draw. */
 int    glyph_index(int c);
@@ -153,7 +155,11 @@ int    glyph_index(int c);
  * adding an offset and can animate by walking one.  mood.c builds it.
  */
 #define PAL_MOOD    1                    /*   1..63   the background field  */
-#define PAL_MOOD_N  47                   /*   1..47; 48..54 fixed colours, 55 keys, 56..63 the HUD */
+#define PAL_MOOD_N  40                   /*   1..40; 41..54 fixed colours, 55 keys, 56..63 the HUD */
+#define PAL_FADE    41                   /*  41..44   the HUD's older steps: red 2, red 3, green 1, green 2 */
+#define PAL_CYAN    45                   /*  45       browzer's name        */
+#define PAL_BLUE    46                   /*  46       a flag's blue         */
+#define PAL_WHITE   47                   /*  47       a flag's white        */
 #define PAL_CREAM   48                   /*  48       cream, for text       */
 #define PAL_OLIVE   49                   /*  49       a dim gold, for quiet text */
 #define PAL_GOLD    50                   /*  50       gold                  */
@@ -161,7 +167,7 @@ int    glyph_index(int c);
 #define PAL_GREEN_D 52                   /*  52       a dark green, to lie behind text */
 #define PAL_ON      53                   /*  53       a setting that is on, in green */
 #define PAL_RED     54                   /*  54       a red, for a bar       */
-#define PAL_KEY     55                   /*  55       keys, in pink          */
+#define PAL_KEY     55                   /*  55       keys, terminal green   */
 #define PAL_HUD     56                   /*  56..63   the HUD's brain        */
 #define PAL_HUD_N   8
 #define PAL_SHADOW  64                   /*  64..71   text drop shadow      */
@@ -216,7 +222,19 @@ typedef struct {
 int  room_open(void);
 int  room_task(const u8 *task, u32 len, u8 *answer, u32 cap, u32 ms, u32 door_fn, u8 *door_buf, u32 door_cap);
 const char *room_why(void);
+int  room_loaded(void);
+void player_room_back(void);           /* player.c: the room's memory back from a big song */
+u32  player_big(void);                 /* player.c: bytes of the room's memory a big song has */
+u32  room_more(u32 n);                 /* the room's memory, lent to the app (Api.more) */
+u32  room_lent(void);                  /* bytes of it the app has */
+extern int g_room_lent;                /* its pages are in the directory: hidden for the player's turn */
 void room_tick(Regs *r);
+int  player_trap(Regs *r);             /* player.c: the music player asks */
+void player_fault(Regs *r, const char *what);
+void player_tick(Regs *r);
+extern volatile int g_hud_busy;           /* hud.c: drawing; the HUD's samples wait */
+void hud_sample(const Regs *r);           /* hud.c: where the processor was, at a tick */
+int  disasm(const u8 *p, u32 eip, char *out, int cap);   /* disasm.c: one instruction as words */
 
 /* --- wall.c: apps kept to their own memory ------------------------------- */
 void   wall_init(void);
@@ -224,6 +242,7 @@ int    wall_on(void);
 void   wall_protect(u32 ro_end);      /* the app's code read-only while it runs */
 void   wall_unprotect(void);
 void   wall_map(u32 addr, u32 len);       /* let the system reach memory that is not RAM (the screen) */
+void   wall_map_io(u32 addr, u32 len);    /* the same, never cached: a chip's registers */
 void   wall_paging(int on);              /* off and on again round a BIOS call */
 int    wall_trap(Regs *r);               /* 1 if it was one of an app's doors  */
 void   wall_fault(Regs *r, const char *what);
@@ -244,10 +263,15 @@ void   irq_unmask(int irq);
 /* --- time.c ------------------------------------------------------------ */
 #define TICK_HZ 250
 extern volatile u32 g_ticks;
+void   mood_app_colours(int first, int n, const u8 *rgb);   /* an app's own, in the background's; n 0: back */
 void   mood_ember(int on);             /* frames in red, gold and green, keys in yellow */
 extern u8 g_key_colour;                /* what a named key is drawn in (term.c) */
 void   mood_neon(u32 t);               /* turns the frames' colours (mood.c) */
+void   mood_hold(int on);              /* 1: nothing turns the colours (a fade has them) */
 extern u32 g_irq_cycles;              /* cycles spent in interrupts (idt.c) */
+extern u32 g_bios_long_ms, g_bios_long_int;   /* the longest BIOS call since asked (bioscall.c) */
+extern u32 g_fill_cycles, g_cd_cycles, g_conv_cycles;        /* the timer's card fill; the background CD reads (time.c, player.c) */
+extern u32 g_audio_gap_ms, g_audio_dry;       /* the card's longest wait for a fill; times it ran dry (audio.c) */
 void   time_init(void);
 u32    ms_now(void);
 int    rand_health(void);             /* the jitter, measured and said on the wire */
@@ -288,11 +312,30 @@ int    spun(u32 start, u32 turn, u32 us);   /* a hardware wait's limit, by cycle
 void   kbd_init(void);
 int    kbd_event(void);                  /* next event, or -1 if none       */
 extern volatile u8 g_ctrl_c;             /* Ctrl-C was pressed: stop what you are saying */
+extern volatile u8 g_esc_hit;            /* an Esc waits to be read (kbd.c): a running script, a network wait stop */
+int    net_stop_asked(void);             /* Esc while an app is in a network call: give up (conn.c) */
+int    serial_esc(void);                 /* an Esc typed on the wire waits to be read */
+void   net_give_up_at(u32 at);           /* every network wait ends by ms_now() == at (0: no limit) */
+void term_pick_copied(void);             /* the pick flashes: it was copied */
 int    kbd_down(u8 scancode);
-void   kbd_resync(void);  /* after anything that masked IRQ1 */
 
 /* --- keymap.c ---------------------------------------------------------- */
 int    keymap_char(int event);           /* character code, or 0            */
+int    line_pick(int *a, int *b);        /* line.c: the picked part, or 0  */
+void   term_input_pick(int a, int b);    /* term.c: shown as picked, once  */
+int    clip_put(const char *t, int n);   /* ui.c: the one clipboard        */
+int    clip_get(char *out, int cap);
+int    keymap_more(void);                /* a second one the same key made, or 0 */
+int    keymap_settle(void);              /* Enter: romaji still waiting goes out (keymap_more) */
+const char *line_shown(int *caret);       /* line.c: the line with a syllable being made */
+void   tabs_clear(void);                  /* tabstore.c: browzer's tabs, 9..12 MB */
+int    tabs_write(int id, u32 at, const u8 *p, u32 n);
+u32    tabs_read(int id, u32 at, u8 *out, u32 n);
+void   ui_keys_text(int on);              /* ui.c: an app takes text (1) or commands (0) */
+int    keymap_preedit(void);             /* the Korean syllable being made, or 0 */
+int    keymap_unwind(void);              /* backspace: one letter of it back; 1 if so */
+int    keymap_pending(int *out, int max);  /* what is being made, as letters  */
+void   keymap_drop(void);                /* let go of it, unsent            */
 int    keymap_key(int event);            /* the same, accent keys ignored   */
 int    keymap_set(const char *code);     /* "se", "us", "de"...: 1 if known */
 void   keymap_switch(void);              /* Alt+Shift: Latin, or back       */
@@ -308,10 +351,10 @@ extern u8 *g_back;
 void   vga_init(void);
 void   vga_wait_retrace(void);
 void   vga_present(void);
-void   vga_clear(u8 colour);
 void   vga_set_palette(const u8 *pal768);
 void   vga_keep_composed(void);       /* the background was not redrawn: keep it */
 void   vga_present_rows(int y0, int y1);  /* send only these rows to the card */
+u32    vga_wholes(void);                    /* whole screens sent so far, from anywhere */
 void   vga_get_palette(u8 *out768);
 void   vga_adopt(void);                     /* take over the boot screen     */
 void   vga_fade_to(const u8 *pal768, int steps);
@@ -326,17 +369,14 @@ u32    perf_fps(void);
 /* --- draw.c ------------------------------------------------------------ */
 void   draw_char(u8 *buf, int x, int y, int c, u8 colour);
 void   draw_text(u8 *buf, int x, int y, const char *s, u8 colour);
-void   draw_text_shadow(u8 *buf, int x, int y, const char *s, u8 fg, u8 bg);
 void   draw_text_outline(u8 *buf, int x, int y, const char *s, u8 fg, u8 bg);
 void   draw_char_outline(u8 *buf, int x, int y, int c, u8 fg, u8 bg);
 int    text_width(const char *s);
-void   draw_rect(u8 *buf, int x, int y, int w, int h, u8 colour);
 void   draw_line_clipped(u8 *buf, int x0, int y0, int x1, int y1,
                          u8 colour, int bx, int by, int bw, int bh);
 void   draw_frame(u8 *buf, int x, int y, int w, int h, u8 colour);
 void   draw_hline(u8 *buf, int x, int y, int w, u8 colour);
 void   draw_vline(u8 *buf, int x, int y, int h, u8 colour);
-void   draw_shade_box(u8 *buf, int x, int y, int w, int h, u8 sub);
 
 /* --- fmt.c ------------------------------------------------------------- */
 char  *fmt_u32(char *dst, u32 v);
@@ -423,10 +463,21 @@ int    term_rows(void);
 #define CH_SHADE2   0xB1                 /* half, chequered                */
 #define CH_SHADE3   0xB2                 /* three quarters                 */
 #define CH_FILL     0xB3                 /* the whole cell                 */
+#define CH_BAR      0xA0                 /* a bar's piece: filled, a quarter of air above (a frame of no arms) */
+
+/* Past one byte, three more an app's DOS text needs (lib/textfile), all
+ * in Unicode's private use: a frame piece whose high four bits say which
+ * of its arms are double; m eighths of a cell filled from the foot, the
+ * left, the top or the right (0x00, 0x10, 0x20, 0x30, + m); its quarters
+ * (1 top left, 2 top right, 4 and 8 below). */
+#define CH_BOXES    0xF100
+#define CH_PART     0xF200
+#define CH_QUARTERS 0xF300
+#define CH_LETTER   0xF400               /* + n: an app's own letter n (term_letters) */
 
 /* True for everything the terminal draws geometrically rather than from a
  * glyph, which is also everything that must reach the edge of its cell. */
-#define CH_IS_CELL(c) ((c) >= CH_FRAME && (c) <= CH_FILL)
+#define CH_IS_CELL(c) ((unsigned)(c) - CH_FRAME <= CH_FILL - CH_FRAME || (unsigned)(c) - CH_BOXES < 0x210u)
 
 void   term_init(void);
 void   term_clear(void);
@@ -442,6 +493,8 @@ void   term_hide(int on);                /* the shell unseen; windows still draw
 void   term_plain(int on);
 int    term_win_open(int w, int h);
 void   term_win_close(void);
+int    term_win_picture(int x, int y, int w, int h, const u8 *pix);   /* an app's picture over the window */
+void   term_letters(const u8 *art, int n);   /* an app's own letters, from CH_LETTER */
 int    term_win_covers(void);            /* an opaque window over everything */
 int    term_dirty_rows(int *y0, int *y1);  /* pixel rows drawn since last asked */
 int    term_dirty_peek(int *y0, int *y1);  /* the same, without forgetting them */
@@ -464,15 +517,11 @@ void   term_frame_row(int w, const char *text, int dbl);
 void   term_frame_bottom(int w, int dbl);
 void   term_scroll_view(int lines);      /* +ve looks back through history  */
 void   term_scroll_home(void);
-int    term_scrolled(void);
 int    term_cursor_col(void);
 int    term_at_origin(void);
-void   term_set_cursor_col(int c);
 void   term_quirks(int on);
 int    term_quirks_on(void);
 void   term_zalgo(int on);
-int    term_zalgo_on(void);
-void   term_rule(void);                  /* a horizontal rule across a row  */
 void   term_input_line(int from_col, const char *s, int caret, u8 colour);
 
 /* --- rtc.c ------------------------------------------------------------- */
@@ -482,6 +531,8 @@ u32    rtc_seconds(void);                /* since 2000; 0 if unreadable    */
 int    rtc_utc(u32 *date, u32 *tod);     /* UTC as YYYYMMDD, hhmmss; 0 if unreadable */
 void   rtc_set_seconds(u32 s);
 int    clock_from_network(void);         /* ask a time server; 1 if set    */
+void   clock_wanted(void);               /* an address came: set it at the first connection */
+int    clock_owed(void);
 int    rtc_battery_ok(void);              /* the clock chip says its battery is good */
 int    rtc_lost_power(void);              /* the BIOS found it had lost power */
 int    clock_drift(s32 *secs);            /* how far out the network found it */
@@ -495,6 +546,9 @@ const char *nts_source(void);            /* where the last time came from  */
 int    nts_trust(void);                  /* 0 signed only, 1 then the network's, 2 then any */
 const char *nts_server(int i);           /* the signed servers, in order   */
 int    nts_settings(int trust, const char server[3][64]);   /* kept on the floppy */
+u32    nts_zone(void);                   /* low byte: quarter hours from UTC+1, signed; 256: no summer time */
+void   nts_zone_set(u32 z);              /* kept by the next nts_settings  */
+void   clock_zone(u32 z);                /* the same, the clock moved with it */
 int    store_clockset_get(u32 *trust, char server[3][64]);
 int    store_clockset_set(u32 trust, const char server[3][64]);
 u32    ip_ntp_server(void);              /* the time server DHCP named, or 0 */
@@ -528,6 +582,7 @@ int    leave_begin(void);                /* bye/reboot: Ozzy on the screen  */
 void   leave_end(void);
 void   boot_result(const char *fmt, ...);   /* ...and what it found          */
 void   boot_end(void);                      /* hold, then fade out           */
+void   boot_breathe(void);                  /* a long step: the screen kept alive */
 
 /* --- wizard.c, cyberdelia.c: the way into the shell -------------------- */
 void   wizard_gate(int lock);               /* until a riddle is answered    */
@@ -535,6 +590,8 @@ void   wizard_gate(int lock);               /* until a riddle is answered    */
 /* --- wizsay.c: the wizard's own words, from WIZARD.WIZ ------------------- */
 int    wizsay_init(void);                   /* at boot; 0: he stays silent    */
 int    wizsay(const char *typed);           /* one line; 0: nothing was said  */
+int    wizsay_riddle(char *out, int cap, void (*between)(void));   /* a riddle of his own; 0: none */
+int    wizard_think(void);                  /* at boot: the gate's riddle, written now */
 void   cyberdelia_jingle(void (*each)(void));  /* a secret, found          */
 void   cyberdelia_enter(void (*each)(void));   /* the screen ripples you in */
 
@@ -556,6 +613,7 @@ int    mood_get(void);
 int    mood_count(void);
 const char *mood_name(int which);
 void   mood_apply_palette(int fade_steps);
+void   mood_fade_palette(void);       /* the same, faded in over the next frames (mood.c) */
 void   mood_set_deep(int on);
 int    mood_deep(void);
 void   mood_build_palette(u8 *out768);
@@ -567,7 +625,6 @@ void   mood_draw_big(u8 *dst, int w, int h, u32 t);   /* straight onto the 800x6
 void   line_init(void);
 void   line_reset(void);
 const char *line_text(void);
-int    line_len(void);
 int    line_caret(void);
 /* Feed it a key event.  Returns 1 when the user pressed Enter and the
  * finished line is ready to be read with line_text(). */
@@ -581,7 +638,6 @@ void   shell_init(void);
 void   shell_banner(void);
 void   shell_prompt(void);
 void   shell_submit(const char *line);
-const char *shell_place(void);
 
 /* --- pcic.c ------------------------------------------------------------ *
  * The PC Card sockets.  A CIS walk hands each tuple to a callback rather
@@ -595,7 +651,6 @@ typedef int (*CisFn)(u8 code, const u8 *body, int len, void *ctx);
 
 int    pcic_probe(void);                 /* sockets found, 0 for none      */
 int    pcic_scan(u16 *ports, u8 *ids, int max);
-int    pcic_sockets(void);
 u16    pcic_port(void);
 u8     pcic_ident(int sock);
 const char *pcic_kind(u8 id);
@@ -647,9 +702,28 @@ int    snd_enabled(void);
 
 /* --- audio.c: samples through the Sound Blaster ------------------------- */
 int    audio_probe(void);
+void   audio_still(void);                 /* boot: the ESS held quiet between sounds */
+void   audio_cd_line(void);              /* the CD drive's own wire, turned up */
 int    audio_open(int rate);              /* -> the rate it got, 0: none   */
+int    audio_stereo(int on);              /* for the next open: 1 if it can */
+int    audio_wide(int on);
+void   audio_mixtest(void);               /* test builds: which mixer input hums */
+void   audio_quiet(void);                 /* test builds: how quiet the card plays */
+void   audio_tone16(void);                /* test builds: a 16-bit left, right, both tone */                /* 16 bits, to 44.1 kHz, the next open: 1 if it can */
+u32    audio_loop_ms(void);               /* the card's loop, playing: ms; 0 not playing */
+void   audio_park(void);                  /* faded to silence, playing on, kept for the player */
+int    audio_parked(void);
+void   audio_park_still(void);            /* parked a while: the ESS's filter clock where it cannot whistle */
+int    audio_unpark(void);                /* taken up again: its rate */
+void   audio_hold(int on);              /* its DMA held still (1) or let go (0) */
 int    audio_space(void);
 int    audio_queued(void);
+u32    audio_queued_ms(void);             /* the queue, in ms of music */
+void   audio_streamed(void);              /* the player's: start with enough */
+/* rerate.c: 480 frames in, 481 out, for the ESS's 481/480-fast rates */
+#define RERATE_MAX 64                    /* frames in a call: few, so its frames in (8 bytes each) stay in the cache from one call to the next */
+void   rerate_start(int channels, int places);   /* places: 481 (44,100, 22,050, 11,025) or 230 (24,000) */
+int    rerate_run(const s16 *in, int n, s16 *out);
 int    audio_write(const u8 *p, int n);
 void   audio_close(void);
 int    audio_listen(int rate, int source); /* record instead: 1 line-in, 0 mic */
@@ -660,6 +734,9 @@ int    snd_has_fm(void);
 void   snd_set_tempo(int bpm);
 int    snd_tempo(void);
 void   snd_next_pattern(void);
+void   snd_set_pattern(int i);
+int    snd_pattern_count(void);
+const char *snd_pattern_name_at(int i);
 int    snd_pattern(void);
 const char *snd_pattern_name(void);
 void   snd_silence(void);
@@ -678,6 +755,10 @@ extern volatile u8 g_chime;             /* the HUD's chime: 1 opening, 2 closing
 int    hud_shown(void);
 void   audio_hit(const u8 *p, u32 n);
 int    audio_gibson(int want);       /* the card for gibson, or done with it */
+int    audio_playing(void);          /* the card is playing (not listening, not closed) */
+void   audio_breathe(void);          /* between disk trips: the music refilled first */
+int    audio_volume(int by);         /* volume up or down by steps; the percent it is now */
+void   audio_let_hits(void);         /* gibson's hits over this card's sound too (the music player) */
 void   snd_key(void);
 void   snd_hush(int on);             /* an app has the sound to itself (1) or not */                /* from the timer: play a key left by kbd.c */          /* kbd.c leaves a key for the timer */
 extern volatile u8  g_beat;
@@ -708,7 +789,6 @@ extern const Nic g_nic_ne2000;
 extern const u8  g_mac_broadcast[6];
 
 int          net_up(void);
-void         net_down(void);
 int          net_ready(void);
 const char  *net_name(void);
 const char  *net_why(void);
@@ -742,6 +822,11 @@ int    tcp_write(const u8 *data, int len);
 int    tcp_read(u8 *buf, int max, int wait_ms);
 void   tcp_close(void);
 int    tcp_open(void);
+int    tcp_swap(void);                   /* the open conversation and the set-aside one change places; 0 if the open one is not idle */
+int    tcp_alive(int wait_ms);           /* the other end answers a keep-alive */
+int    tcp_park(void);                   /* the open conversation waits aside, unanswered, while an authority is asked; 0 if it is not idle */
+int    tcp_unpark(void);                 /* ... and is the open one again; 0 if it ended meanwhile, 2 if its other end said goodbye meanwhile */
+int    tcp_pending(int wait_ms);         /* bytes that came and are not read; waits that long for the first */
 int    tcp_done(void);
 const char *tcp_why(void);
 
@@ -807,7 +892,60 @@ const char *tls_kex(void);              /* the key exchange, as words */
 int    ecdh_p256(const u8 secret[32], const u8 *peer, u8 shared[32], u8 pub[65]);
 int    ecdh(int curve, const u8 *secret, const u8 *peer, u8 *shared, u8 *pub);   /* CURVE_P256 or CURVE_P384 */
 const char *x509_who(void);              /* who vouched, after a good check */
+#define X509_SHOWN 153
+void   x509_shown(u8 *keep, int put);    /* who vouched, x509_detail and x509_standing: kept, or put back */
 int    x509_roots(void);                 /* how many authorities are trusted */
+
+/* --- has the certificate been withdrawn?  (x509.c hands over, revoke.c asks) --- */
+/* A certificate known to be withdrawn -- by WITHDRAW.DAT or by its
+ * authority's own word -- is refused with no "go there anyway".  0: the
+ * offer is made, as for any proof that failed. */
+#define WITHDRAWN_FINAL 1
+typedef struct { const u8 *p; int len; } DerSpan;
+int    der_next(const u8 **p, const u8 *end, int *tag, DerSpan *val, DerSpan *whole);
+int    der_want(const u8 **p, const u8 *end, int tag, DerSpan *val, DerSpan *whole);
+int    der_time(const DerSpan *t, int tag, u32 *date, u32 *tod);   /* YYYYMMDD, hhmmss */
+/* One certificate of the chain just proved, with what asking its
+ * authority about it takes: copied here, so it stays when the
+ * handshake's own bytes are gone. */
+#define LINK_SERIAL 24                   /* a serial number: 20 bytes at most by the rule book */
+#define LINK_URL    128                  /* an address to ask at; the longest of 14 real ones looked at was 88 */
+typedef struct {
+    u8   serial[LINK_SERIAL];
+    int  nserial;                        /* 0: longer than that, so nobody can be asked */
+    u8   name256[32], name1[20];         /* its authority's name, hashed both ways an answer may label it */
+    u8   key256[32], key1[20];           /* and its authority's public key  */
+    char ocsp[LINK_URL], list[LINK_URL]; /* where its authority answers, and where its list is: "" none usable */
+    u8   named;                          /* it names somewhere to ask, usable or not */
+    u8   ca;                             /* it is an authority's own        */
+    char who[48];                        /* whose it is, for the wire       */
+} X509Link;
+int    x509_path(void);                  /* certificates in the chain just proved, the site's first, the root not among them */
+int    x509_must_staple(void);           /* one of them promises a stapled answer (RFC 7633) */
+int    x509_link_fp(int i, u8 fp[32]);   /* what the i'th is known by       */
+const X509Link *x509_link(int i);        /* the i'th, made ready to be asked about; 0 if it cannot be */
+/* Signed by that certificate's authority?  alg: an AlgorithmIdentifier's
+ * inside.  data, or for a list the hash of it made as it arrived (digest,
+ * of the kind x509_sig_hash names).  list: what is signed is a list of
+ * withdrawn certificates, which the authority must be allowed to sign. */
+int    x509_signed(const DerSpan *alg, const u8 *data, int dlen, const u8 *digest, const DerSpan *sig, int list);
+int    x509_sig_hash(const DerSpan *alg);   /* HASH_SHA256..., 0: a kind not taken (SHA-1 among them) */
+/* An answer's signature (RFC 6960 4.2.2.2): by the authority itself, or by
+ * whoever it made a certificate for signing answers, found among certs.
+ * idtag, id: who the answer says signed it.  valid: that certificate's
+ * dates (date, time, date, time), or all 0 when the authority signed.
+ * 1 signed; 0 the signature does not check out (or is of a kind not
+ * taken: SHA-1); -1 nobody the authority lets sign for it is named. */
+int    x509_answer_signed(const DerSpan *alg, const DerSpan *tbs, const DerSpan *sig, int idtag, const DerSpan *id,
+                          const DerSpan *certs, u32 valid[4]);
+enum { STANDS_UNCHECKED, STANDS_STAPLED, STANDS_LIST, STANDS_ASKED, STANDS_REMEMBERED, STANDS_NOBODY };
+int    x509_standing(int set);           /* how it is known the certificate still stands; set < 0 only reads */
+int    x509_final(void);                 /* the last refusal was a certificate in WITHDRAW.DAT */
+/* revoke.c */
+int    revoke_check(const char *host, void (*note)(const char *), char *why, int whycap);   /* 1 good, 2 good but the connection did not last the asking, 0 no answer, -1 withdrawn */
+void   revoke_clock(int on);             /* the clock is being set: answers are judged by their own dates */
+int    revoke_clock_ok(u32 secs);        /* ... and this time, since 2000, falls inside all of them */
+int    conn_standing(char *out, int cap);
 void   hmac_sha256(const u8 *key, u32 klen, const u8 *msg, u32 mlen, u8 out[32]);
 void   hkdf_extract(const u8 *salt, u32 slen, const u8 *ikm, u32 ilen, u8 prk[32]);
 void   hkdf_expand(const u8 prk[32], const u8 *info, u32 ilen, u8 *out, u32 olen);
@@ -880,10 +1018,12 @@ void   rand_add(u32 v);
 void   rand_bytes(u8 *out, int n);
 
 /* --- tls.c --------------------------------------------------------------- */
-int    tls_connect(const char *host);
+int    tls_connect(const char *host, u32 part);   /* part: port, and 0x10000 for a request without cookies */
+int    tls_resumed(void);                /* this connection went on from a ticket */
 int    tls_write(const u8 *data, int len);
 int    tls_read(u8 *buf, int max, int wait_ms);
 void   tls_close(void);
+int    tls_swap(void);                   /* the open connection's keys and the set-aside one's change places */
 const char *tls_why(void);
 int    tls_post_quantum(void);
 void   tls_offer_pq(int on);
@@ -891,23 +1031,24 @@ int    tls_pq_broke(void);
 const char *tls_cipher(void);
 void   tls_check(int on);                /* 0: go on without the proof      */
 int    tls_untrusted(void);              /* the failure: it could not prove */
+int    tls_final(void);                  /* ... and "go there anyway" is not to be offered: its certificate was withdrawn */
+int    tls_staple(const u8 **p);         /* the answer about its certificate the server sent along (OCSP stapling); 0 none */
+int    tls_settle(int wait_ms);          /* take what it sent after the handshake (tickets); 1 if the connection is then idle */
+void   tls_refuse(const char *reason, int final);   /* proved, then found withdrawn or unanswered: ended, nothing of it kept */
+void   tls_stands(void);                 /* x509_standing is known now: kept with the site's tickets */
 int    tls_wanted_cert(void);            /* it asked for our certificate, then refused: its alert, or 0 */
 int    tls_checked(void);                /* this connection was proved      */
 const char *tls_who(void);               /* the authority that vouched      */
+int    tls_version(void);                /* 12 or 13                        */
+void   x509_detail(char site[48], char from[12], char until[12], char key[16]);
 void   tls_set_note(void (*fn)(const char *));
 void   tls_alpn(const char *proto);      /* ask for this protocol (ALPN), "" none */
 int    tls_export(const char *label, const u8 *ctx, int clen, u8 *out, int olen);
 int    tls_checking(void);               /* whether certificates are being checked */
 
 /* --- el3.c -------------------------------------------------------------- */
-int    el3_start(int sock, u32 cor, u16 io);
+int    el3_start(int sock, u32 cor, u16 io);   /* a socket already powered up and ready (pcic_power_up) */
 void   el3_stop(void);
-int    el3_up(void);
-u16    el3_io(void);
-int    el3_socket(void);
-u16    el3_product(void);
-u16    el3_maker(void);
-const u8 *el3_mac(void);
 int    el3_link(void);
 
 /* --- vbe.c ------------------------------------------------------------- */
@@ -921,7 +1062,6 @@ typedef struct {
 } VbeMode;
 
 int    vbe_probe(void);
-int    vbe_present(void);
 u16    vbe_version(void);
 u32    vbe_vram_kb(void);
 const char *vbe_oem(void);
@@ -934,15 +1074,19 @@ int    vga_go_big(void);
 void   vga_go_small(void);
 int    vga_redo_big(void);
 void   vga_redo_small(void);             /* 320x200 set again, as it was     */
+void   vga_recheck(void);                /* a moment after the start: colour table and switches checked, sent again */
 int    vga_is_big(void);
 void   vga_compose(void);
 void   vga_shrink(void);
 u8    *vga_canvas(void);
+u8    *vga_canvas_fresh(void);       /* the same, for drawing over every pixel of it */
 int    vga_width(void);
 int    vga_height(void);
 int    vga_pitch(void);
 int    vga_scale(void);
 u16    vga_big_mode(void);
+void   vga_forget(void);                 /* the card was written behind vga.c's back: send it whole next */
+volatile u8 *vga_lfb(void);              /* the card's own memory, when at 800x600 */
 
 /* --- serial.c ---------------------------------------------------------- */
 void   serial_init(void);
@@ -954,7 +1098,6 @@ int    serial_getc(void);                /* -1 when nothing has arrived    */
 u32    serial_sent(void);
 u32    serial_received(void);
 int    serial_echo(void);
-void   serial_set_echo(int on);
 
 /* --- bios.S ------------------------------------------------------------ *
  * Drops to real mode, performs INT 13h, and comes back.  Returns the
@@ -976,13 +1119,90 @@ void   serial_irq(void);
 void   time_init(void);
 
 /* --- disk.c ------------------------------------------------------------ */
-#define DISK_BUF_SEG 0x7000              /* 0x70000: below 1MB, and clear
-                                          * of a 64K boundary             */
+#define DISK_BUF_SEG 0x7000              /* 0x70000: below 1MB; a whole
+                                          * cylinder (18 KB) stays inside
+                                          * its 64K page                  */
 #define DISK_BUF     ((volatile u8 *)0x70000)
-#define VBE_BUF_SEG  0x7200              /* 0x72000: clear of the disk    */
-#define VBE_BUF      ((volatile u8 *)0x72000)
+#define VBE_BUF_SEG  0x7480              /* 0x74800: clear of the disk    */
+#define VBE_BUF      ((volatile u8 *)0x74800)
 int    disk_read(u32 lba, int count);
+int    disk_is_hard(void);              /* started from a hard disk */
+int    fdc_transfer(u32 lba, int count, int write);   /* fdc.c: the floppy without the BIOS; 1, 0 (BIOS next), -2 locked, -3 another floppy */
+int    fdc_rested(void);                /* the motor stopped since last asked: a disk may be swapped unseen */
+extern int g_swapped;                   /* disk.c: another floppy is in the drive; nothing written until... */
+int    disk_swapped(void);              /* ...this has made fs and store forget the old one (1: it did) */
+void   fs_check(void);                  /* before a write: the floppy still the one whose tables are held? */
+void   store_lost(void);                /* the floppy changed: the two files looked up again before a write */
+extern const char store_changed[];      /* what store_save says when it wrote nothing for that (-1) */
+extern const char store_putback[];      /* and how to put it right */
+void   disk_selfcheck(void);            /* test build: `floppycheck` */
+void   fdc_force(int q);                /* test build: READ ID's answer made up (0: asked) */
+void   fdc_noline(void);                /* test build: `floppyline`, the change line ignored */
+void   fdc_mute(void);                  /* test build: `floppymute`, every command after the reset unanswered */
+void   fdc_turn(void);                  /* test build: `floppyturn`, the emulator's floppy as slow as a turning disk */
+int    fdc_usable(void);                /* it may be tried now (interrupts on, not inside one) */
+int    fdc_busy(void);                  /* a floppy command in flight: its DMA and the buffer at 0x70000 taken */
+void   fdc_irq(void);
+void   fdc_tick(void);                  /* from the timer: the motor off when idle */
+void   fdc_to_bios(void);               /* around a BIOS trip */
+void   fdc_from_bios(int ok);           /* ok: the BIOS read it */
+int    disk_floppy(u32 lba, int count); /* the floppy's sectors into DISK_BUF, either way, from either disk */
+int    ata_identify(int dev, u32 *sectors, char *model, int cap);   /* ata.c: dev 0..3 */
+int    ata_read(int dev, u32 lba, int count, u8 *buf);
+int    ata_write(int dev, u32 lba, int count, const u8 *buf);
+extern u32 g_ata_writes;
+int    atapi_identify(int dev, char *model, int cap);  /* a CD drive at dev 0..3 */
+int    atapi_packet(int dev, const u8 *pkt, u8 *buf, u32 max, int *sense, u32 ms);
+int    ide_claim(void);                 /* the drives to the foreground; 0 if called from the background read */
+void   ide_free(void);
+int    atapi_bg_start(int dev, const u8 *pkt, u8 *out, u32 max);   /* a packet answered in the background */
+int    atapi_bg_result(int *sense);     /* -2 going; bytes; -1 */
+void   atapi_bg_step(void);             /* from the timer */
+int    iso_music_tracks(u8 *num, u32 *lba, u32 *len, int max);
+int    iso_bg_music(u32 lba, int n, u8 *out);
+int    iso_bg_play(u32 lba, u32 n);
+int    iso_bg_result(int *sense);
+int    iso_bg_data(u32 lba, int n, u8 *out);
+int    iso_extent(const char *path, u32 *lba, u32 *size);
+/* player.c: the music player's box */
+int    player_cd(const char *path);
+int    player_file(const char *path, int drive);   /* drive: as fs_use's */
+int    player_bytes(const u8 *p, u32 n, const char *name);
+void   player_key(int o, int a);
+void   player_yield(void);
+#ifdef FLOPOS_AB
+void   hud_prof(void);                      /* the laptop build's profile, on the wire */
+#endif
+#if defined(FLOPOS_TEST) || defined(FLOPOS_AB)
+void   hud_gap_frame(int done);             /* test builds: a frame begins (0) or ends (1); long gaps on the wire */
+#endif
+const char *player_why(void);
+int    player_current(void);
+int    player_leave(void);
+void   player_back(int was);
+void   player_deferred(void);
+int    fs_idle(void);                    /* spare time: a piece of the card's table looked over ahead; 1 if it did */
+void   fs_forget_card(void);             /* the card written underneath while FLOPOS runs from the floppy */
+void   player_feed(void);                /* between frames: a big file's next piece off the floppy or the disk */
+int    inv_player_cd(const char *path);
+int    inv_player_file(const char *path, int drive);
+void   app_audio_yield(void);
+int    app_audio_open(int rate);
+int    app_audio_listen(int rate, int source);
+int    app_audio_space(void);
+int    app_audio_queued(void);
+int    app_audio_write(const u8 *p, int n);
+void   app_audio_close(void);
+void   app_audio_feeder(void (*fn)(void));
+int    hd_probe(int dev, u32 *sectors, char *model, int cap, int *used);   /* hdinst.c */
+int    hd_sectors(int dev, u32 lba, int n, u8 *buf, int write);   /* DECREASEMEHERE's: whole sectors of a hard disk */
+int    hd_floppy(u32 lba, int n, u8 *buf);                         /* and of the floppy (in the drive); -1 none there */
+int    fdc_space(u32 *free_s, u32 *total_s);
+int    fdc_in(void);                     /* a floppy in the drive, run from the hard disk */  /* a floppy's room, run from the hard disk */
+extern int g_disk_flip;                 /* fs.c's other drive is in use (fs_use): disk.c reads and writes it */
 int    disk_read_run(u32 lba, u32 sectors, u8 *dst);
+int    disk_read_long(u32 lba, u32 sectors, u8 *dst);   /* the card: one command, 255 at most */
+int    disk_read_bytes(u32 lba, u32 bytes, u8 *dst);   /* whole sectors read, only bytes copied */
 int    disk_write_run(u32 lba, u32 sectors, const u8 *src);
 
 /* --- fs.c ----------------------------------------------------------------- */
@@ -990,7 +1210,9 @@ typedef struct { u32 first, size; } FsFile;
 int    fs_mount(void);
 int    fs_find(const char *name, FsFile *f);
 int    fs_one_piece(const char *name, u32 *lba, u32 *sectors);   /* where a fixed file lies */
+u32    fs_serial(void);                 /* the floppy's own number (boot sector), 0 if none */
 int    fs_read(const FsFile *f, u8 *buf, u32 max);
+int    fs_read_at(const FsFile *f, u32 from, u8 *buf, u32 n);   /* a piece, from a multiple of 512 */
 int    fs_write_inplace(const FsFile *f, const u8 *buf);
 int    fs_is_file(const FsFile *f);      /* a real file's place and length  */
 void   fs_each(void (*fn)(const char *name, u32 size, void *ctx), void *ctx);
@@ -998,17 +1220,46 @@ void   fs_each(void (*fn)(const char *name, u32 size, void *ctx), void *ctx);
 /* The inventory: your own folder on the floppy, where files and folders
  * are made, changed, moved and removed.  Paths are names with / between
  * them, down from that folder; "" is the folder itself. */
-typedef struct { char name[13]; u8 folder; u16 date, time; u32 size; } FsItem;
+typedef struct { char name[1024]; u8 folder; u16 date, time; u32 size; } FsItem;   /* app.h's InvItem */
+int    fs_letter(char *d, u32 cp);       /* a Unicode letter as a FLOPOS string's bytes */
 int    inv_list(const char *dir, void (*fn)(const FsItem *it, void *ctx), void *ctx);
 int    inv_stat(const char *path, FsItem *it);
 int    inv_read(const char *path, u8 *buf, u32 max);      /* bytes, or -1   */
+int    inv_open(const char *path, FsFile *f);             /* where it is, to read in pieces */
+int    inv_read_at(const char *path, u32 from, u8 *buf, u32 n);   /* a piece, from a multiple of 2048 */
 int    inv_write(const char *path, const u8 *buf, u32 n); /* make or replace */
 int    inv_mkdir(const char *path);
 int    inv_remove(const char *path);
 int    inv_move(const char *from, const char *to);
 u32    inv_room(void);                    /* bytes free on the floppy       */
 u32    inv_size(void);                    /* bytes it holds for files, in all */
+int    inv_space(u32 *free_s, u32 *total_s);   /* both in 512-byte sectors   */
+u32    inv_spc(void);                          /* a cluster's sectors; 0 none */
+u32    sec_bytes(u32 s);                  /* sectors as bytes, at most 4 GB */
 const char *inv_why(void);                /* why the last one failed        */    /* -> 1 on success               */
+const char *iso_path(const char *p);       /* iso.c: past "CD:", or 0     */
+int    iso_stat(const char *path, FsItem *it);
+int    iso_list(const char *path, void (*fn)(const FsItem *it, void *ctx), void *ctx);
+u32    iso_listed(void);                 /* inside iso_list's fn: where that file begins on the disc */
+int    iso_read(const char *path, u8 *buf, u32 max);
+int    iso_blocks(u32 lba, u32 n, u8 *out);
+u32    iso_gen(void);
+int    inv_copy(const char *from, const char *to, void (*note)(const char *name, int pct));
+int    inv_pipe(const char *to, u32 size, u8 *buf, int (*fill)(u32 n), void (*note)(const char *name, int pct));
+int    fs_use(int d);                    /* the drive inv_ works on: 0 FLOPOS's, 1 the other; the one before */
+int    inv_drive(int d);                 /* that drive looked at: its floppy swaps so far, -1 unreadable */
+void   fs_forget_floppy(void);
+void   fs_forget_own(void);              /* the disk FLOPOS runs from, written underneath (DECREASEMEHERE) */           /* the floppy's tables forgotten, whichever drive it is */
+void   inv_copy_end(void);                 /* the app gone: a copy it left half done let go */
+const char *iso_why(void);
+int    iso_track(const char *path, u32 *lba, u32 *n);  /* a track of music: where, how long */
+int    iso_music(u32 lba, int n, u8 *out);   /* n blocks of 2352 bytes; 0: drive plays alone */
+int    iso_play(u32 lba, u32 n);             /* the drive plays it by itself; n 0 stops */
+int    inv_cd_track(const char *path, u32 *lba, u32 *n);
+int    inv_cd_music(u32 lba, int n, u8 *out);
+int    inv_cd_play(u32 lba, u32 n);
+int    inv_cd_size(u32 *bytes, u32 *tracks, u32 *secs);
+int    iso_size(u32 *bytes, u32 *tracks, u32 *secs);   /* files' bytes; music's tracks and seconds */
 int    disk_write(u32 lba, int count);
 u8     disk_last_status(void);
 
@@ -1019,6 +1270,19 @@ u8     disk_last_status(void);
 
 void   store_init(void);
 int    store_ready(void);
+void   store_moved(void);                /* pull.c: the floppy was rewritten */
+void   fs_forget(void);
+void   cmd_pull(void);
+void   cmd_cdcheck(void);
+void   cmd_vidprobe(void);
+void   player_unload(void);              /* test builds: PLAYER.BIN anew at the next music */
+int    atapi_pio32(int on);           /* -1 asks; returns what it was */
+void   screen_now(void);                 /* shell.c: draw it all now */
+u32    serial_lost(void);
+void   serial_raw(int on);
+void   serial_wire(int on);             /* the wire on or off: off, nothing goes out or is taken in */
+int    serial_wire_on(void);
+extern volatile int g_wire_look;
 int    store_save(void);                 /* -> 1 if everything landed      */
 int    store_unsaved(void);
 void   store_reload(void);               /* the files changed under us     */
@@ -1026,7 +1290,23 @@ int    store_net_get(u32 *how, u32 *ip, u32 *mask, u32 *gw, u32 *dns);
 int    store_net_set(u32 how, u32 ip, u32 mask, u32 gw, u32 dns);
 const char *store_keys_get(void);         /* chosen under this release, or 0 */
 int    store_keys_set(const char *code);
+int    store_prefs_get(u32 *bits);        /* the shell's small choices, kept */
+int    store_prefs_set(u32 bits);
 void   main_pump(int now);
+void   busy_breathe(void);              /* long sums: the screen and network now and then (main.c) */
+int    busy_share(int pct);             /* the sums' part beside frames, in hundredths (0 the usual); the last */
+void   disk_breathe(u32 left, u32 late);   /* the disks' waits: a frame if one fits in `left` ms (or none for `late`), no disk */
+int    frame_late(u32 ms);              /* no frame for ms, and frames may come from waits */
+void   pause_frames(u32 ms, u32 late);  /* at least ms, frames where they fit (or after late); no disk, no network */
+int    ide_busy(void);                  /* a foreground command on the IDE channels (ata.c) */
+void   breathe_stop(void);              /* the goodbye: no more frames from inside waits and sums */
+void   slow_frames(void);               /* test builds: `slowframes`, the laptop's frames and music */
+void   slow_tick(void);                 /* its timer turn (idt.c) */
+void   pause_check(void);               /* test builds: `pausecheck` */
+void   unpack_spoil(void);              /* test builds: `unpackspoil`, the next program's first unpack fails (inflate.c) */
+u32    frames_drawn(void);              /* test builds: frames so far */
+u32    frame_peak(void);                /* test builds: the longest frame lately */
+int    frames_may(void);                /* test builds: frames may come from inside waits now */
 
 /* --- ui.c --------------------------------------------------------------- */
 #define UK_UP    0x110001
@@ -1044,13 +1324,14 @@ void   main_pump(int now);
 #define UK_END   0x11000D
 #define UK_DEL   0x11000E
 int    ui_key(void);
-int    ui_wait_key(void);
 int    ui_key_mods(int *mods);
 void   netui_run(void);
 void   clockui_run(void);
 int    net_online(void);                 /* the network up, with an address */
 int    app_run(const char *word, int argc, char **argv);
 void   apps_list(void);
+void   apps_names(void (*fn)(const char *word, void *ctx), void *ctx);
+void   shell_names(void (*fn)(const char *word, void *ctx), void *ctx);
 int    ip_apply_saved(void);
 u32    store_boots(void);
 
@@ -1075,18 +1356,22 @@ int    power_off(void);  /* returns only if it could not */
 /* --- hud.c: ctrl-shift-f10 ------------------------------------------- */
 extern volatile int g_hud_toggle;
 
-/* kbpick.c: Ctrl+Shift+F1, a window to choose the keyboard from. */
+/* kbpick.c: Ctrl+Shift+F2, a window to choose the keyboard from. */
 extern volatile int g_kbpick_open;
 extern volatile int g_screen_again;      /* Ctrl+Shift+F5: switch the screen again */
+void screen_check_soon(void);            /* the gate is up: the start's screen check a second from now */
+void screen_start(void);                 /* the gate drawn, still black: the start's own Ctrl+Shift+F5 */
 int    kbpick_takes_keys(void);
 void   kbpick_key(int ev);
 void   kbpick_frame(u8 *dst, u32 t);
 int    kbpick_rect(int *x0, int *y0, int *x1, int *y1);
 extern u32 g_idle_cycles;
 void   hud_frame(u8 *canvas, u32 t);
+void   hud_preload(void);                /* the HUD's names, read at boot */
 u32    perf_us(int phase);
 u32    perf_us(int phase);
-int    hud_rect(int *x0, int *y0, int *x1, int *y1);
+int    hud_rect(int i, int *x0, int *y0, int *x1, int *y1);   /* what it changed, rectangle i */
+int    hud_cover(void);                  /* pixel rows it covers, all the way down */
 int    hud_takes_keys(void);
 void   hud_key(int ev);
 void   idle_wait(void);                  /* halt until an interrupt, counted as idle */
@@ -1098,10 +1383,12 @@ u32    app_bytes(void);
 void   term_tap(void (*fn)(int c));      /* everything printed, to fn too   */
 int    term_muted(void);
 void   term_refresh(void);               /* a window drawn again, all of it */
+void   term_cover(int y);                /* the HUD covers the top y pixel rows: not drawn under it */
 void   term_cell_size(int *w, int *h);
 int    term_pitch(void);
 void   term_overlay_cell(u8 *dst, int px, int py, int c, u8 fg, u8 bg);
 void   term_overlay_fill(u8 *dst, int px, int py, int w, int h, u8 colour);
+void   term_overlay_tiny(u8 *dst, int px, int py, int c, u8 fg);   /* the large face, one pixel a pixel */
 void   vga_set_colours(int first, int n, const u8 *rgb);
 void   vga_present_rect(int x0, int y0, int x1, int y1);
 

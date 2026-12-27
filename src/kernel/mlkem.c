@@ -70,6 +70,7 @@ static u16 mulq(u32 a, u32 b) { return (u16)(a * b % Q); }
 static void ntt(Poly f)
 {
     int len, start, j, i = 1;
+    busy_breathe();                      /* the screen and network now and then */
     for (len = 128; len >= 2; len >>= 1)
         for (start = 0; start < 256; start += 2 * len) {
             u32 z = s_zeta[i++];
@@ -84,6 +85,7 @@ static void ntt(Poly f)
 static void intt(Poly f)
 {
     int len, start, j, i = 127;
+    busy_breathe();                      /* the screen and network now and then */
     for (len = 2; len <= 128; len <<= 1)
         for (start = 0; start < 256; start += 2 * len) {
             u32 z = s_zeta[i--];
@@ -100,6 +102,7 @@ static void intt(Poly f)
 static void mul_acc(Poly h, const Poly f, const Poly g)
 {
     int i;
+    busy_breathe();                      /* the screen and network now and then */
     for (i = 0; i < 128; i++) {
         u32 a0 = f[2 * i], a1 = f[2 * i + 1], b0 = g[2 * i], b1 = g[2 * i + 1];
         u16 c0 = addq(mulq(a0, b0), mulq(mulq(a1, b1), s_gamma[i]));
@@ -119,6 +122,7 @@ static void sample_ntt(Poly a, const u8 rho[32], u8 j, u8 i)
     int n = 0;
     int x;
 
+    busy_breathe();                      /* the screen and network now and then */
     for (x = 0; x < 32; x++) seed[x] = rho[x];
     seed[32] = j; seed[33] = i;
     keccak_init(&k, 168, 0x1F);
@@ -140,6 +144,7 @@ static void sample_cbd2(Poly f, const u8 seed[32], u8 n)
     u8 in[33], buf[128];
     int i;
 
+    busy_breathe();                      /* the screen and network now and then */
     for (i = 0; i < 32; i++) in[i] = seed[i];
     in[32] = n;
     shake256(in, 33, buf, 128);

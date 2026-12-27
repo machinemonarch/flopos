@@ -163,6 +163,12 @@ LAYOUTS += [
   ("il", "Hebrew", dict(HE, latin="us")),
   ("yi", "Yiddish", dict(YI, latin="us")),
 ]
+# Japanese: the American keys, typed in romaji and turned into katakana by
+# keymap.c ("ka" is カ); Alt+Shift for plain Latin.
+LAYOUTS.append(("jp", "Japanese", dict([l for n, _, l in LAYOUTS if n == "us"][0], latin="us")))
+# Korean: the American keys, read as the 2-set Korean layout (q is ㅂ, k is
+# ㅏ) and put together into syllables by keymap.c; Alt+Shift for Latin.
+LAYOUTS.append(("kr", "Korean", dict([l for n, _, l in LAYOUTS if n == "us"][0], latin="us")))
 
 LEVELS = ["plain", "shift", "altgr", "altgr_shift"]
 

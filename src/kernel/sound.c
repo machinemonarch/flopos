@@ -14,6 +14,7 @@
  */
 #include "flopos.h"
 #include "io.h"
+#include "inflate.h"
 
 #define PIT_CH2  0x42
 #define PIT_CMD  0x43
@@ -148,13 +149,23 @@ static const Pattern s_pats[] = {
      DR_BD|DR_HH, _, DR_HH, _, DR_SD|DR_HH, _, DR_HH, _,
      DR_BD|DR_HH, _, DR_HH, _, DR_SD|DR_HH, _, DR_HH, DR_HH }, 32, 4 },
 
- { "TEMPLE", 2, 15, 80,
-   { 36, _, _, _, 36, _, _, _, 34, _, _, _, 34, _, _, _,
-     36, _, _, _, 36, _, _, _, 31, _, _, _, 31, _, _, _ },
-   { 60, _, _, _, _, _, _, _, 67, _, _, _, _, _, _, _,
-     58, _, _, _, _, _, _, _, 65, _, _, _, _, _, _, _ },
-   { DR_BD, _, _, _, _, _, _, _, _, _, _, _, DR_CYM, _, _, _,
-     DR_BD, _, _, _, _, _, _, _, _, _, _, _, DR_CYM, _, _, _ }, 32, 4 },
+ /* A temple: slow, high and far away, in F with a raised fourth (the B),
+  * which is what makes it float.  Half a second a step, a chord every
+  * four seconds, no drums.  On FM it gets voices of its own (temple_*
+  * below): choir pads swelling and dying away under each other, a soft
+  * flute with its own echo, a low sine.  The speaker plays the lanes. */
+ { "TEMPLE", 2, 15, 60,
+   /* bass: the chords' roots */ {
+    41, _, _, _, _, _, _, _, 41, _, _, _, _, _, _, _,
+    45, _, _, _, _, _, _, _, 38, _, _, _, _, _, _, _,
+    34, _, _, _, _, _, _, _, 36, _, _, _, _, _, _, _,
+    41, _, _, _, _, _, _, _, 40, _, _, _, _, _, _, _ },
+   /* lead: the flute */ {
+    69, _, _, 72, 76, _, _, _, 74, _, _, 71, _, _, _, _,
+    76, _, _, _, 72, _, 71, _, 69, _, _, _, _, _, 67, _,
+    74, _, _, 72, _, _, 69, _, 67, _, _, _, 74, _, _, _,
+    76, _, _, 77, 76, _, 72, _, 71, _, _, _, 69, _, _, _ },
+   /* drum */ { 0 }, 64, 4 },
 
  { "SPIRAL", 1, 6, 150,
    { 36, _, 36, _, 43, _, 36, _, 41, _, 36, _, 38, _, 31, _,
@@ -295,6 +306,78 @@ static void opl_drums(u8 mask)
     if (mask) opl_write(0xBD, (u8)(RHY_ON | (mask & 0x1F)));
 }
 
+/* --- the temple's own voices ------------------------------------------
+ * The drums' rhythm mode is turned off so all nine channels sing: 0 the
+ * low sine, 1 the flute, 2 its echo a step behind, 3-5 and 6-8 two sets of
+ * choir pads.  The sets take turns, chord by chord, so the last chord is
+ * still dying away while the next one swells -- the nearest an FM chip
+ * comes to a hall.  Vibrato and tremolo on, slow attacks, long releases. */
+#define TEMPLE_PAT 4
+static int s_voiced = -1;                /* 1 temple's voices, 0 the others', -1 not known */
+static u8  s_echo;                       /* the flute's last note, for the echo */
+static const u8 s_chords[8][3] = {
+    { 53, 57, 64 },                      /* Fmaj7                          */
+    { 55, 59, 62 },                      /* G over F: the raised fourth    */
+    { 57, 60, 64 },                      /* Am                             */
+    { 53, 57, 62 },                      /* Dm                             */
+    { 58, 62, 69 },                      /* Bbmaj7                         */
+    { 55, 60, 62 },                      /* Csus2                          */
+    { 53, 57, 64 },                      /* Fmaj7                          */
+    { 52, 57, 59 },                      /* Esus4, leaning back to F       */
+};
+
+static void all_off(int n)
+{
+    int ch;
+    for (ch = 0; ch < n; ch++) opl_note_off(ch);
+}
+
+static void music_voices(void)
+{
+    /* ch0: bass, square-ish, short decay */
+    opl_voice(0, 0x01, 0x10, 0xF8, 0x57, 0x01,
+                 0x01, 0x00, 0xF6, 0x36, 0x00, 0x08);
+    /* ch1: lead, bright with feedback */
+    opl_voice(1, 0x21, 0x1A, 0xF4, 0x38, 0x02,
+                 0x01, 0x05, 0xE8, 0x28, 0x00, 0x0C);
+    /* ch2: a fifth above, soft, long release for the drone */
+    opl_voice(2, 0x31, 0x24, 0x93, 0x15, 0x03,
+                 0x11, 0x08, 0x85, 0x15, 0x00, 0x04);
+    opl_rhythm_init();
+}
+
+static void temple_voices(void)
+{
+    int ch;
+    opl_write(0xBD, 0xC0);               /* no drums; deep tremolo and vibrato */
+    all_off(9);
+    opl_voice(0, 0x21, 0x2C, 0x42, 0x14, 0x00,          /* a low sine, swelling in */
+                 0x21, 0x00, 0x42, 0x14, 0x00, 0x00);
+    opl_voice(1, 0x61, 0x26, 0x63, 0x24, 0x00,          /* the flute: little else but a sine */
+                 0x61, 0x00, 0x63, 0x24, 0x00, 0x02);
+    opl_voice(2, 0x61, 0x26, 0x63, 0x24, 0x00,          /* its echo, further off */
+                 0x61, 0x08, 0x63, 0x24, 0x00, 0x02);
+    for (ch = 3; ch < 9; ch++)                          /* choir: aah, from a long way off */
+        opl_voice(ch, 0xE1, 0x1C, 0x33, 0x13, 0x00,
+                      0x62, 0x06, 0x33, 0x13, 0x00, 0x06);
+}
+
+/* One step of the temple, on FM. */
+static void temple_step(int idx, int bass, int lead)
+{
+    if (s_echo) { opl_note_off(2); opl_note_on(2, s_echo); s_echo = 0; }
+    if ((idx & 7) == 0) {
+        int ci = idx >> 3, set = (ci & 1) ? 6 : 3, old = (ci & 1) ? 3 : 6, k;
+        for (k = 0; k < 3; k++) opl_note_off(old + k);          /* left to die away */
+        for (k = 0; k < 3; k++) { opl_note_off(set + k); opl_note_on(set + k, s_chords[ci][k]); }
+        if (bass) { opl_note_off(0); opl_note_on(0, bass); }
+    }
+    if (lead) {
+        opl_note_off(1); opl_note_on(1, lead);
+        s_echo = (u8)lead;
+    }
+}
+
 /* --- PC speaker -------------------------------------------------------- */
 static void spk_on(u16 divisor)
 {
@@ -358,29 +441,20 @@ void snd_init(void)
     recalc_tempo();
 
     s_fm = opl_detect();
+    if (s_fm && !(inb(OPL_ADDR) & 0x06)) s_fm = 3;   /* an OPL3's status keeps bits 1-2 clear, an OPL2's sets them */
     if (s_fm) {
         opl_write(0x01, 0x20);           /* waveform select enabled        */
         opl_write(0x08, 0x00);           /* no note-select split           */
 
 
-        /* ch0: bass, square-ish, short decay */
-        opl_voice(0, 0x01, 0x10, 0xF8, 0x57, 0x01,
-                     0x01, 0x00, 0xF6, 0x36, 0x00, 0x08);
-        /* ch1: lead, bright with feedback */
-        opl_voice(1, 0x21, 0x1A, 0xF4, 0x38, 0x02,
-                     0x01, 0x05, 0xE8, 0x28, 0x00, 0x0C);
-        /* ch2: a fifth above, soft, long release for the drone */
-        opl_voice(2, 0x31, 0x24, 0x93, 0x15, 0x03,
-                     0x11, 0x08, 0x85, 0x15, 0x00, 0x04);
-
-        opl_rhythm_init();
+        s_voiced = -1;                   /* the first step voices the chip */
     }
     snd_set_tempo(s_pats[s_pat].bpm);
     g_beat = 0;
     g_bar = 0;
 }
 
-int snd_has_fm(void) { return s_fm; }
+int snd_has_fm(void) { return s_fm; }               /* 0 none, 1 an OPL2, 3 an OPL3 */
 int snd_enabled(void) { return s_on; }
 int snd_tempo(void) { return s_bpm; }
 int snd_pattern(void) { return s_pat; }
@@ -398,9 +472,10 @@ void snd_silence(void)
 {
     spk_off();
     if (s_fm) {
-        opl_note_off(0); opl_note_off(1); opl_note_off(2);
-        opl_write(0xBD, RHY_ON);
+        if (s_voiced == 1) all_off(9);   /* the temple sings on all nine */
+        else { opl_note_off(0); opl_note_off(1); opl_note_off(2); opl_write(0xBD, RHY_ON); }
     }
+    s_echo = 0;
 }
 
 void snd_toggle(void)
@@ -409,9 +484,14 @@ void snd_toggle(void)
     if (!s_on) snd_silence();
 }
 
-void snd_next_pattern(void)
+int snd_pattern_count(void) { return PAT_COUNT; }
+const char *snd_pattern_name_at(int i) { return s_pats[i].name; }
+
+void snd_next_pattern(void) { snd_set_pattern(s_pat + 1); }
+
+void snd_set_pattern(int i)
 {
-    s_pat = (s_pat + 1) % PAT_COUNT;
+    s_pat = i % PAT_COUNT;
     s_tick_in_step = 0;
     g_step = 0;
     snd_silence();
@@ -428,6 +508,8 @@ void snd_sweep_begin(void)
     s_sweeping = 1;
     spk_off();
     if (s_fm) {
+        if (s_voiced == 1) all_off(9);
+        s_voiced = -1;                   /* made again after */
         opl_note_off(0); opl_note_off(1); opl_note_off(2);
         opl_write(0xBD, RHY_ON);
         /* A bright, buzzing voice with feedback: it has to carry a slide
@@ -480,8 +562,22 @@ void snd_sweep_end(void)
  * decay and a little vibrato, two channels taking turns so each one rings
  * on under the next.  Without FM a bell is the speaker, and whoever rang
  * it stops it again.  `quiet` silences all of it.
+ *
+ * A voice let go still hums its last pitch, about 90 dB down (laptop
+ * line-in: 440 Hz, 31 dB over the floor, gone the moment the pitch went
+ * to nothing).  So the three effect voices are parked with no pitch at
+ * all: at the start of every effect, and once the bells have rung out
+ * after one.
  */
 static int s_bell_ch;
+#define PARK_TICKS (8 * TICK_HZ)         /* the bells' release is about 5 s */
+static volatile u16 s_park;              /* ticks to the parking; 0 none due */
+
+static void fx_quiet(void)
+{
+    int ch;
+    for (ch = 3; ch < 6; ch++) { opl_write((u8)(0xA0 + ch), 0); opl_write((u8)(0xB0 + ch), 0); }
+}
 
 static void opl_hz(int ch, int hz, int on)
 {
@@ -502,10 +598,14 @@ static void opl_hz(int ch, int hz, int on)
 void snd_fx_begin(void)
 {
     s_sweeping = 1;
+    s_park = 0;
     spk_off();
     s_bell_ch = 0;
     if (s_fm) {
+        if (s_voiced == 1) all_off(9);
+        s_voiced = -1;                   /* made again after */
         opl_note_off(0); opl_note_off(1); opl_note_off(2);
+        fx_quiet();
         /* 3: square-ish, sustained while held. */
         opl_voice(3, 0x21, 0x14, 0xF0, 0x0F, 0x00,
                      0x21, 0x04, 0xF0, 0x0F, 0x00, 0x0E);
@@ -519,8 +619,8 @@ void snd_fx_begin(void)
 
 void snd_fx_square(int hz)
 {
-    if (!s_sweeping) return;
-    if (hz <= 0 || !s_on) {
+    if (!s_sweeping) return;            /* the gate's sound plays with the music off too (Max) */
+    if (hz <= 0) {
         spk_off();
         if (s_fm) opl_hz(3, 440, 0);
         return;
@@ -531,7 +631,7 @@ void snd_fx_square(int hz)
 
 void snd_fx_bell(int hz)
 {
-    if (!s_sweeping || !s_on || hz <= 0) return;
+    if (!s_sweeping || hz <= 0) return;
     if (s_fm) {
         int ch = 4 + s_bell_ch;
         s_bell_ch ^= 1;
@@ -548,8 +648,17 @@ void snd_fx_end(void)
         opl_hz(3, 440, 0);
         opl_hz(4, 440, 0);               /* the bells ring out on release   */
         opl_hz(5, 440, 0);
+        s_park = PARK_TICKS;
     }
     s_sweeping = 0;
+}
+
+/* From the tick, once the bells have rung out: voices 3-5 with no pitch,
+ * unless the temple has taken them since. */
+static void fx_park(void)
+{
+    if (!s_park || --s_park || s_sweeping || s_voiced == 1) return;
+    fx_quiet();
 }
 
 /* --- the sequencer, called at TICK_HZ ---------------------------------- */
@@ -562,15 +671,18 @@ static u8 *s_gib, *s_chime[2];          /* the key's hit; the HUD opening, closi
 static u32 s_gib_n, s_chime_n[2];
 volatile u8 g_chime;                     /* from the keyboard: 1 the HUD opens, 2 it closes */
 
-/* A sound off the floppy, once, kept. */
-static u8 *load_raw(const char *name, u32 *n)
+/* A sound off the floppy, once, kept.  The floppy carries it packed
+ * (tools/build/mkimage.py): it comes through the loader every packed data
+ * file comes through (inflate.c, load_whole), which checks its checksum
+ * and hands over the samples as they were made; a plain file loads too. */
+static __attribute__((noinline)) u8 *load_raw(const char *name, u32 *n)   /* three callers, one copy: the floppy's room */
 {
     FsFile f;
     u8 *p;
     *n = 0;
-    if (!fs_find(name, &f) || !f.size || f.size > 16384) return 0;
-    p = halloc(f.size);
-    if (fs_read(&f, p, f.size) > 0) *n = f.size;
+    if (!fs_find(name, &f) || f.size > 16384) return 0;
+    p = load_whole(&f, 16384, n);
+    if (!p) *n = 0;
     return p;
 }
 
@@ -614,14 +726,15 @@ void snd_key(void)
 
 void snd_tick(void)
 {
+    fx_park();
     if (s_sweeping || (g_hush & 1)) return;
 
     const Pattern *p = &s_pats[s_pat];
     int step_len, idx, bass, lead, voice;
     u8  drum;
 
-    /* Beat envelopes decay whether or not the sound is on, so the visuals
-     * keep pulsing for anyone running this silently. */
+    /* Nothing sets the beat any more (the background keeps its light
+     * steady); what is left of one dies away. */
     g_beat = (u8)(g_beat > 12 ? g_beat - 12 : 0);
     g_bar  = (u8)(g_bar  > 3  ? g_bar  - 3  : 0);
 
@@ -695,13 +808,16 @@ void snd_tick(void)
 
     /* The beat meter follows the kick, not the grid, so what the screen
      * does lines up with what you actually hear. */
-    if (drum & DR_BD) g_beat = 255;
-    else if (drum) g_beat = 160;
-    if ((g_step % (u32)(pat_len(p) / 2)) == 0) g_bar = 255;
-
     if (!s_on) return;
 
     if (s_fm) {
+        int want = s_pat == TEMPLE_PAT;
+        if (s_voiced != want) {
+            if (s_voiced == 1) all_off(9);
+            if (want) temple_voices(); else music_voices();
+            s_voiced = want;
+        }
+        if (want) { temple_step(idx, bass, lead); return; }
         opl_drums((u8)drum);
         if (bass) opl_note_on(0, bass);
         if (lead) opl_note_on(1, lead);

@@ -149,13 +149,6 @@ static void el3_discard(void)
         if (!(st() & S_CMD_BUSY)) return;
 }
 
-int  el3_up(void)        { return s_up; }
-u16  el3_io(void)        { return s_io; }
-int  el3_socket(void)    { return s_sock; }
-u16  el3_product(void)   { return s_prod; }
-u16  el3_maker(void)     { return s_manf; }
-const u8 *el3_mac(void)  { return s_mac; }
-
 /* Bring the card up far enough to ask it who it is.
  *
  * Switching it on is two separate things that are easy to confuse.  The
@@ -198,12 +191,15 @@ static int el3_find(void)
 
     if (!n) { s_why = "no PC Card adapter answered"; return 0; }
 
-    for (sock = 0; sock < n; sock++) {
+    for (sock = 0; sock < n && !net_stop_asked(); sock++) {   /* Esc (conn.c): no further */
         Found f;
         if (!pcic_present(sock)) continue;
         if (pcic_claimed(sock)) continue;
         if (!pcic_power_up(sock, 1)) { pcic_power_down(sock); continue; }
 
+        /* Powered up and out of reset: el3_start goes on from here, and
+         * does not switch it off and on again (half a second on the
+         * laptop, the screen standing still meanwhile). */
         f.cor = 0; f.func = -1;
         if (pcic_cis_walk(sock, el3_tuple, &f) > 0 &&
             f.func == FUNC_NETWORK && f.cor) {
@@ -252,9 +248,7 @@ int el3_start(int sock, u32 cor, u16 io)
     s_io = io;
 
     if (!pcic_present(sock)) { s_why = "the socket is empty"; return 0; }
-    pcic_claim(sock, 1);
-    if (!pcic_power_up(sock, 1))
-        return el3_fail(sock, "the card never came ready after power");
+    pcic_claim(sock, 1);                 /* powered and ready: el3_find did that */
 
     /* The socket side first: sixteen of the machine's I/O addresses, sent
      * to the card.  Nothing touched afterwards may switch this off again,
@@ -268,7 +262,7 @@ int el3_start(int sock, u32 cor, u16 io)
      * default, written into its configuration option register.  Until this
      * happens the card is a memory card and ignores I/O altogether. */
     pcic_attr_write(sock, cor, 0x01);
-    delay_ms(20);
+    pause_frames(20, 0);
 
     /* Answering at all?  Nothing at an address reads as all ones.  If it
      * is not, the option register's own value goes into the reason: "it

@@ -3,7 +3,7 @@
 #define KEYMAPS_H
 
 #define KEYMAP_SCANS 0x59
-#define KEYMAP_COUNT 17
+#define KEYMAP_COUNT 19
 
 typedef struct {
     const char *code;                    /* what you type: se, us, de ...  */

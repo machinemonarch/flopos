@@ -26,10 +26,12 @@ typedef signed int          s32;
 typedef unsigned long long  u64;
 #endif
 
-#define APP_API_VERSION 12
+#define APP_API_VERSION 31
 #define APP_BASE        0x00C00000u      /* 12MB: three whole 4MB pages, the app's own */
 #define APP_MAX         0x00C00000u      /* 12MB: code, data, buffers and the stack */
 #define APP_STACK       0x00040000u      /* the top 256KB: its stack, and a page the system fills in */
+#define APP_MORE_BASE   0x01800000u      /* 24MB: where memory it borrows appears (more) */
+#define APP_MORE_MAX    0x00700000u      /* 7MB: the most there is to borrow */
 
 typedef struct {
     char magic[8];                       /* "FLOPAPP" and a zero           */
@@ -48,12 +50,33 @@ typedef struct { u32 first, size; } AppFile;
  * canary): "STAK".  The kernel says so instead of "invalid opcode". */
 #define STACK_SMASHED 0x4B415453u
 
+/* The music player, as player_now tells it. */
+typedef struct {
+    u32 state;                           /* 0 stopped, 1 playing, 2 paused  */
+    u32 track;                           /* its number on the disc          */
+    u32 pos_ms, len_ms;                  /* len_ms 0: not known             */
+    u32 drive;                           /* 1: the CD drive plays it itself */
+    char why[64];                        /* why it stopped, if it was not asked to */
+    u32 kind;                            /* 1 a CD's music, 2 a file        */
+    char name[48];                       /* a file's name, or a song's title */
+    u32 about;                           /* 1: len_ms is a guess            */
+} PlayerNow;
+#define PLAYER_PAUSE 2
+#define PLAYER_STOP  3
+#define PLAYER_NEXT  4
+#define PLAYER_PREV  5
+#define PLAYER_SEEK  6
+#define PLAYER_BYTES_MAX 0x80000u        /* what player_file and player_bytes take at most (512 KB) */
+/* The card's own loop, in bytes: when audio_queued says 0, this much may
+ * still be on its way to the ear (three seconds at 22,050 mono). */
+#define AUDIO_LOOP 65536u
+
 /* A thing in the inventory, as inv_list and inv_stat give it.  The date
  * and time are as FAT12 keeps them: year-1980 in the top 7 bits of date,
  * then month (4 bits) and day (5); hours in the top 5 of time, then
  * minutes (6) and seconds/2 (5). */
-typedef struct { char name[13]; u8 folder; u16 date, time; u32 size; } InvItem;
-#define INV_PATH 80                      /* a path's longest, with its zero */
+typedef struct { char name[1024]; u8 folder; u16 date, time; u32 size; } InvItem;   /* name: up to 255 letters (FAT's most), a FLOPOS string */
+#define INV_PATH 1024                    /* a path's longest, with its zero */
 
 /* Colours: palette indices, the same ones the shell uses. */
 #define A_TEXT    94                     /* PAL_TEXT + 22                  */
@@ -61,9 +84,10 @@ typedef struct { char name[13]; u8 folder; u16 date, time; u32 size; } InvItem;
 #define A_BRIGHT  130                    /* PAL_BRIGHT + 26                */
 #define A_ACCENT  158                    /* PAL_ACCENT + 22                */
 #define A_GREY    242                    /* PAL_GREY + 10                  */
+#define A_CYAN    45                     /* PAL_CYAN: browzer's name */
 #define A_NEON    184                    /* 184..199: the frame's loop of colours, which turns by itself */
 #define A_NEON_N  16
-#define A_KEY     55                     /* PAL_KEY: a key to press, pink  */
+#define A_KEY     55                     /* PAL_KEY: a key to press, green */
 #define A_CREAM   48                     /* fixed colours, whatever the mood: cream, for text */
 #define A_OLIVE   49                     /* a dim gold, for quiet text      */
 #define A_GOLD    50
@@ -71,11 +95,13 @@ typedef struct { char name[13]; u8 folder; u16 date, time; u32 size; } InvItem;
 #define A_GREEN_D 52                     /* a dark green, to lie behind text */
 #define A_ON      53                     /* PAL_ON: a setting that is on, green */
 #define A_RED     54                     /* PAL_RED                         */
-#define A_KEYMARK "\1"                    /* in text: pink on, or off again  */
+#define A_KEYMARK "\1"                    /* in text: green on, or off again */
 #define A_BANANA  254                    /* PAL_BANANA + 6                 */
 #define A_PAPER   65                     /* a window's own background      */
 #define A_HILITE  236                    /* a highlighted row              */
 #define A_SELECT  140                    /* selected text, behind it       */
+#define A_RAMP    200                    /* 200..231, in a terminal (win_ember(3)) only: green, yellow, red */
+#define A_RAMP_N  32
 
 /* How a character in a window is drawn, beyond its colour. */
 #define AT_BOLD      0x01
@@ -92,6 +118,16 @@ typedef struct { char name[13]; u8 folder; u16 date, time; u32 size; } InvItem;
 #define A_FR_TEE_L 0x9B
 #define A_FR_TEE_R 0x97
 
+/* Past one byte (in Unicode's private use), what a DOS text's art needs
+ * (lib/textfile makes them): a frame piece whose high four bits say which
+ * of its arms are double; m eighths of a cell filled from the foot, the
+ * left, the top or the right (+ 0x00, 0x10, 0x20, 0x30, + m); a cell's
+ * quarters (+ 1 top left, 2 top right, 4 and 8 below). */
+#define A_CH_BOXES    0xF100
+#define A_CH_PART     0xF200
+#define A_CH_QUARTERS 0xF300
+#define A_CH_LETTER   0xF400             /* + n: the app's own letter n (letters) */
+
 /* The Swedish letters, as the keyboard produces them and the font draws them. */
 #define A_CH_ARING   0x80                /* Å */
 #define A_CH_ADIA    0x81                /* Ä */
@@ -100,6 +136,8 @@ typedef struct { char name[13]; u8 folder; u16 date, time; u32 size; } InvItem;
 #define A_CH_ADIA_L  0x87                /* ä */
 #define A_CH_ODIA_L  0x88                /* ö */
 #define A_CH_FILL    0xB3                /* a whole cell, filled          */
+#define A_CH_BAR     0xA0                /* a bar's piece: filled, a little air above */
+#define A_OLIVE      49                  /* a dim gold                    */
 
 /* The other keyboards' letters (German, French, Spanish, Italian, the
  * pound): from 0xB4 up a letter's code is its Latin-1 number, é is 0xE9.
@@ -208,6 +246,11 @@ typedef struct {
     int  wanted_cert;                    /* it asked for ours, then refused: its alert */
     char who[48];                        /* the authority that vouched      */
     char cipher[24];
+    int  version;                        /* TLS 12 or 13                    */
+    char kex[40];                        /* how the keys were agreed        */
+    char site[48];                       /* whose certificate (org or name) */
+    char from[12], until[12];            /* its dates, YYYY-MM-DD           */
+    char key[16];                        /* its key: "RSA 2048", "ECDSA P-256" */
 } ConnInfo;
 
 typedef struct {
@@ -257,8 +300,13 @@ typedef struct {
      * prove who it is, telling note how it is going.  On failure,
      * conn_why() is a whole sentence to show.  conn_read returns bytes,
      * 0 when the other end has finished, -1 when it went quiet for
-     * wait_ms, -2 when it broke.  conn_check(0) lets the next secure
-     * connection through without the proof, for "go there anyway". */
+     * wait_ms, -2 when it broke.  An Esc that waits to be read stops
+     * whichever of these is under way, or the next one asked for, at
+     * once: it fails (conn_read: -1), the connection is closed, conn_why()
+     * is "Stopped.", and the Esc is still there to read.  conn_read for
+     * no bytes takes nothing and only says whether one waits (-1).  conn_check(0) lets the next secure
+     * connection through without the proof, for "go there anyway".  secure 3: secure, for a
+     * request without cookies, which never goes on from a ticket of one with them (tls.c). */
     int  (*net_online)(void);
     int  (*conn_open)(const char *host, u16 port, int secure, void (*note)(const char *t));
     int  (*conn_write)(const u8 *d, int n);
@@ -306,8 +354,8 @@ typedef struct {
      * changed, moved and removed; any other computer sees them as plain
      * files in a folder called INVENTORY.  A path is names with / between
      * them, down from that folder ("" is the folder itself, "NOTES/A.MD"
-     * a file in a folder); a name is up to eight letters or digits, a dot
-     * and up to three more; folders go seven deep.  No path can leave the
+     * a file in a folder); a name is up to 255 letters, none of
+     * \ / : * ? " < > |; folders go seven deep.  No path can leave the
      * inventory.  Each call that can fail returns 0 (or -1 where it
      * returns a count), and inv_why() is then a sentence to show.
      *
@@ -327,14 +375,16 @@ typedef struct {
     const char *(*inv_why)(void);
 
     /* What to run when this app has left: an app's name and its words,
-     * as they would be typed ("scribe NOTES/A.MD").  That is how one app
-     * hands over to another; only apps can be named. */
+     * as they would be typed ("scribe NOTES/A.MD"; a word in "..." keeps
+     * its spaces).  That is how one app hands over to another; only apps
+     * can be named.  The next app's inv_ calls go to the drive this one's
+     * went to last (inv_drive). */
     void (*then)(const char *command);
 
     /* ---- version 7 ---- */
     /* The frames' turning colours instead of neon, until the app leaves or
      * turns it off: 1 red, gold and green, with keys in yellow instead of
-     * pink; 2 ice: cyan, teal and blue, a glint of silver, black. */
+     * green; 2 ice: cyan, teal and blue, a glint of silver, black. */
     void (*win_ember)(int on);
 
     /* ---- version 8: sealing and opening ---- */
@@ -381,7 +431,203 @@ typedef struct {
     void (*crypt_cbc)(const u8 key[16], const u8 iv[16], const u8 *in, u32 n, u8 *out);
     /* The bytes the floppy holds for files, in all (inv_room is what is free). */
     u32  (*inv_size)(void);
+
+    /* ---- version 13: one clipboard for every program ---- */
+    /* Text as FLOPOS writes strings (a_ch_next reads it).  clip_put keeps
+     * n bytes (at most 4096); clip_get copies it out, ended with a 0, and
+     * returns its length. */
+    int  (*clip_put)(const char *t, int n);
+    int  (*clip_get)(char *out, int cap);
+
+    /* ---- version 16: hard disks, for DECREASEMEHERE ---- */
+    /* What is at disk dev (0..3: first channel's master and slave, then
+     * the second's): its size in sectors, its name (cap bytes, at most
+     * 48), and whether anything is written at its start.  0: no disk. */
+    int  (*hd_probe)(int dev, u32 *sectors, char *model, int cap, int *used);
+    /* Retired in version 26 (DECREASEMEHERE installs by itself, with
+     * hd_sectors): they answer 0 and "". */
+    int  (*hd_install)(int dev, void (*note)(int stage, int pct));
+    const char *(*hd_why)(void);
+
+    /* ---- version 17: text or commands ---- */
+    /* 1 while the app takes text (a name, an address, a document): keys
+     * are what the keyboard types.  0, the default, while keys are
+     * commands: on a keyboard with a second alphabet (Korean, Hebrew,
+     * Bulgarian ...) a letter key gives its Latin letter, so y is y. */
+    void (*keys_text)(int on);
+
+    /* ---- version 18: the tab store ---- */
+    /* Up to 3 MB kept outside the app, in things numbered 0..15 (browzer's
+     * tabs).  tabs_write puts n bytes at offset at: 0 starts the thing
+     * again (n 0 empties it), anything else must be where it ends; 1 if
+     * it went, 0 if the store is full.  tabs_read copies up to n from at,
+     * and says how many.  Empty each time an app starts. */
+    int  (*tabs_write)(int id, u32 at, const u8 *p, u32 n);
+    u32  (*tabs_read)(int id, u32 at, u8 *out, u32 n);
+
+    /* ---- version 19: stereo ---- */
+    /* audio_stereo(1) before audio_open: audio_write then takes left and
+     * right bytes by turns.  Returns 0 if the card plays mono only. */
+    int  (*audio_stereo)(int on);
+
+    /* ---- version 20: music CDs ---- */
+    /* A track on the CD ("CD:Track 03.cda", as inv_list shows them): where
+     * it begins and its length, in blocks of 2352 bytes.  0: inv_why says. */
+    int  (*cd_track)(const char *path, u32 *lba, u32 *blocks);
+    /* n (1..16) blocks of the music from lba into out: 16-bit left and
+     * right by turns, 44100 a second.  n when they came; 0 when this
+     * drive will not hand music over (cd_play then); -1, inv_why says. */
+    int  (*cd_music)(u32 lba, int n, u8 *out);
+    /* The drive plays blocks from lba by itself, down its own wire to the
+     * sound card; blocks 0 stops it.  1 when it took the order. */
+    int  (*cd_play)(u32 lba, u32 blocks);
+
+    /* ---- version 21: the music player ---- */
+    /* It plays on whatever app is open (the HUD shows it, and takes its
+     * keys).  player_cd: a track on the CD ("CD:Track 03.cda") and those
+     * after it; 0, inv_why says why.  player_key: PLAYER_PAUSE (pause or
+     * play on), _STOP, _NEXT, _PREV, or _SEEK with arg milliseconds (less
+     * than 0: back).  player_now: how it is going. */
+    int  (*player_cd)(const char *path);
+    void (*player_key)(int what, int arg);
+    void (*player_now)(PlayerNow *out);
+
+    /* ---- version 22: the music player plays files ---- */
+    /* player_file: a recording or a song from the drive the inv_ calls go
+     * to (inv_drive), floppy or disk (up
+     * to 512 KB read first, a bigger one as it plays; a song over 512 KB
+     * up to 7 MB while no page runs scripts) or a CD (read as it plays,
+     * then the folder's others); 0, inv_why says why.  player_bytes: one already in memory (up to 512
+     * KB), with the name to show; 0 if it is too big. */
+    int  (*player_file)(const char *path);
+    int  (*player_bytes)(const u8 *p, u32 n, const char *name);
+
+    /* ---- how much is where ---- */
+    /* The disc in the CD drive: the bytes of its files (0: none), its
+     * tracks of music and their playing time in seconds.  0: no disc to
+     * read, inv_why says why. */
+    int  (*cd_size)(u32 *bytes, u32 *tracks, u32 *secs);
+    /* 1 when FLOPOS started from a hard disk: the inventory is there, and
+     * inv_room and inv_size are that disk's, not the floppy's. */
+    int  (*disk_hard)(void);
+
+    /* ---- version 24 ---- */
+    /* Retired in version 26, as hd_install: they answer 0. */
+    int  (*hd_flopos)(int dev);
+    int  (*hd_upgrade)(int dev, void (*note)(int stage, int pct));
+    /* A drive's room, for the inventory: which 0 the floppy (known while
+     * FLOPOS runs from it; run from the hard disk, as last looked), 1 the
+     * hard disk FLOPOS is on.  1 and the free and whole bytes when it is
+     * there to say; 0 when not.  2: run from the hard disk, look at the
+     * floppy now (it spins up for a moment).  3: the drive inv_drive
+     * points at now.  In bytes, at most 4 GB less a byte; which | 4: in
+     * sectors of 512 bytes, for a card that holds more.  3 | 8: the free
+     * sectors, and in total how many sectors a cluster is, the least a
+     * file or folder takes there (0 from a system before 2.0).  The CD's
+     * is cd_size. */
+    int  (*disk_space)(int which, u32 *free_bytes, u32 *total);
+    /* A file, or a folder with all in it, from the inventory or a CD to a
+     * new name in the inventory, a piece at a time; note: the file being
+     * written and how far, in per cent.  0 and inv_why when not. */
+    int  (*inv_copy)(const char *from, const char *to, void (*note)(const char *name, int pct));
+    /* Retired in version 26: it answers "". */
+    const char *(*hd_now)(void);
+
+    /* ---- version 26: DECREASEMEHERE installs by itself ---- */
+    /* n (1..128) whole sectors of hard disk dev from sector lba, read into
+     * buf (write 0) or written from it (write 1), the disk FLOPOS runs
+     * from too.  hd_floppy: n sectors of the floppy, read: the one FLOPOS
+     * started from, or the one in the drive when it started from a hard
+     * disk (-1 there: the drive is empty, asked with lba 0).  Only
+     * DECREASEMEHERE may; 1 when it worked. */
+    int  (*hd_sectors)(int dev, u32 lba, int n, u8 *buf, int write);
+    int  (*hd_floppy)(u32 lba, int n, u8 *buf);
+
+    /* ---- version 27: the inventory's two drives ---- */
+    /* n bytes of a file in the inventory or on a CD from `from` on, a
+     * multiple of 2048; buf holds n rounded up to a multiple of 2048.  How
+     * many came (fewer at the file's end), or -1 and inv_why. */
+    int  (*inv_read_at)(const char *path, u32 from, u8 *buf, u32 n);
+    /* A file from elsewhere into the inventory as `to`, size bytes: fill(n)
+     * puts the next n (32 KB, the last fewer) in buf, which holds 32 KB, and
+     * returns n; anything else stops it, and nothing is left behind.  size
+     * ~0u: not known; fill returns how many came, fewer than n only at the
+     * end, and the disk running out of room stops it.  fill
+     * may read (not write) with the other inv_ calls.  note as inv_copy's.
+     * 1 done, 0 not (inv_why). */
+    int  (*inv_pipe)(const char *to, u32 size, u8 *buf, int (*fill)(u32 n), void (*note)(const char *name, int pct));
+    /* Which drive this app's inv_ calls go to from now on: 0 the one FLOPOS
+     * started from, 1 the other (the hard disk's FAT partition when it
+     * started from the floppy, the floppy when it started from the hard
+     * disk; INVENTORY.APP's, OWL.APP's and
+     * BROWZER.APP's alone).  It is looked at: the answer is how
+     * many floppies have been swapped so far (another number than before:
+     * another floppy), or -1 when it cannot be read.  d | 2: a floppy's
+     * first sectors are read again now, as before a write.  4: which drive
+     * the calls go to now, unlooked (an app handed over to, then's). */
+    int  (*inv_drive)(int d);
+
+    /* ---- version 28: books ---- */
+    /* Deflate (RFC 1951), as zip files and PDFs keep their pieces: n
+     * bytes from in unpacked into out, at most cap.  The bytes made, or
+     * -1 if it is broken or does not fit (then out holds what did fit,
+     * whole blocks of it).  It is the unpacker the system loads apps
+     * with; there is no second one. */
+    int  (*inflate)(const u8 *in, u32 n, u8 *out, u32 cap);
+    /* A picture in the window: w x h colours (palette indices), a row
+     * after another, put at pixel x, y from the window's top-left corner
+     * and cut at its edges.  It is drawn over the cells, again whenever
+     * something under it is, from pix itself: change pix, then call
+     * again to have it shown.  pix 0 takes it away; so does closing the
+     * window.  h below 0: a picture -h high in which colour 0 lets the
+     * cells under it show (the window's cells are all drawn again).
+     * Returns the window's size in pixels, width << 16 | height
+     * (800 x 600 on the big screen); w 0 and pix 0 only ask that. */
+    int  (*win_picture)(int x, int y, int w, int h, const u8 *pix);
+    /* The app's own colours: n palette entries from first, which must lie
+     * in A_PAL_APP .. A_PAL_APP + A_PAL_APP_N - 1 (the background's, which
+     * a whole-screen window hides), three bytes each, red, green and blue
+     * from 0 to 63.  The background's own come back when the app leaves. */
+    void (*palette)(int first, int n, const u8 *rgb);
+
+    /* ---- version 29: DOS text ---- */
+    /* Letters the system font lacks, the app's own, drawn as A_CH_LETTER
+     * + 0 .. n - 1 (at most 256) until it leaves or calls again; n 0
+     * forgets them.  32 bytes each, kept in the app's memory: the easy
+     * face's eleven rows (u16, two bits a pixel, column 0 lowest), then
+     * five columns of the large face and four of the small (bit 0 at the
+     * top), and one spare.  tools/build/mkfont.py makes them. */
+    void (*letters)(const u8 *art, int n);
+
+    /* ---- version 30: memory to borrow ---- */
+    /* bytes of memory beyond the app's own, at APP_MORE_BASE, all zero:
+     * the script room's, which stands idle while no page runs scripts
+     * (asking unloads an idle room).  Asking again for more keeps what is
+     * there; 0 gives it all back (as leaving does).  Returns how many it
+     * has now, a multiple of 4 KB, APP_MORE_MAX at most; 0: this machine
+     * has none to lend (under 31 MB); 1: it is in use (a page's scripts
+     * at work, or a big song in the music player).  It is wiped when lent
+     * and when given back, and reaching past its end closes the app.  The
+     * system takes no pointer into it: copy to the app's own memory what
+     * is handed to any other call. */
+    u32  (*more)(u32 bytes);
+
+    /* ---- version 31: does the certificate still stand? ---- */
+    /* Every secure connection that proved itself has also had its
+     * certificate, and its authorities' above it, asked about: withdrawn
+     * ones never get as far as the app (conn_open fails, conn_why says
+     * why).  This says how the open connection's was found to stand, as
+     * words for after "Whether it still stands: " -- "a stapled answer",
+     * "the authority's list", "the authority, asked", "remembered", "its
+     * authority gives nobody to ask", or "not checked" (no proof was
+     * asked for, or there is no secure connection) -- at most cap bytes
+     * with the 0.  Returns 0 for "not checked", else 1 to 5 in that
+     * order. */
+    int  (*conn_standing)(char *out, int cap);
 } Api;
+
+#define A_PAL_APP   1                    /* the colours an app may set (palette) */
+#define A_PAL_APP_N 40
 
 #define CRYPT_CHACHA20_POLY1305 0        /* 256-bit key                     */
 #define CRYPT_AES256_GCM        1        /* 256-bit key                     */

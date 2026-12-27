@@ -6,50 +6,46 @@ CHANGELOG.
 
 ## Planned
 
-- **Stereo, later:** The card is Sound Blaster Pro compatible, which plays 8-bit stereo up to 22 kHz (`dsp` says which card: 4.xx would allow 16-bit). FLOPOS plays mono, adding the channels before the costly last step of decoding; stereo roughly doubles that step (Opus from about 10% of the machine to 15-20%). It needs a stereo mode in `audio.c` and each decoder keeping its channels apart.
+### Music and radio
 
-## Waiting to be picked
+- **Bigger files in the player:** From the floppy or hard disk it holds 512 KB (songs on a CD about 1 MB, in what it borrows); longer ones need reading in pieces as the CD does.
+- **Cheaper Opus:** a 24 kHz path without the doubling filter (about a tenth of the player's time in QEMU).
+- **Radio in the background:** Live streams stop when browzer closes. The network talks one conversation at a time, driven by the app in front; a stream that outlives browzer needs the kernel to keep a second conversation going from the timer (TCP and TLS reworked; about 3 pieces of work).
+- **Opus speech:** a station of nothing but speech-coded Opus (Opus's SILK mode) is refused; music in Opus plays.
+- **More streamed stations:** HLS sealed with SAMPLE-AES, or cut from one long file (byte ranges), is refused.
 
-- **One connection for many files:** browzer asks in HTTP/1.0, so every page, script and stylesheet opens a new connection with a full TLS handshake, heavy work for a Pentium. Keeping the line open (HTTP/1.1) needs page lengths and pieces (chunked) read in `web.c` and the script fetches, a line kept per site in the kernel, and a retry when a site has quietly hung up. Medium-large; time a slow page first to see what it saves.
-- **Tabs in browzer:** Several pages open at once, switched with a key, each keeping its place. It weighs memory (32 MB, with the script room's share) and goes well with one connection kept per site.
+### browzer
 
-- **A chat app:** Like Discord, IRC, WhatsApp or Signal; which is open. IRC is easiest for this machine, given a channel worth being in.
-- **A mystical protocol for sharing data:** A client on the Toshiba and a server elsewhere, doing what SFTP, NFS or SMB do without reinventing netcat. It should feel obscure and enticing, like a forgotten metro tunnel, all the way down to how it checks data and starts a session. What it is for is undecided, so it starts with an interview of its product owner.
+- **Say what is happening:** browzer's status line says what it is doing, as the wire does (looking up, connecting, the secure handshake, loading, and how far a page's scripts have got); every app the same, so nobody wonders whether it froze.
+- **Scrolling a page while it loads:** today nothing can be scrolled until the new page is laid out. The page should be drawn as it arrives and scroll at once, and the picked link stay picked while content above or below it comes in.
+- **File uploads in forms:** browzer can't send a file from a disk with a form yet.
+- **Fractions on pages (minor):** ¼, ½ and ¾ show as `?` in browzer (Wikipedia's "5¼-inch" reads "5?-inch").
 
-## Audit, one part at a time
+### owl
 
-A full read of the code for bugs and holes, too big for one go, so a part
-per round, most exposed first. Each round: read every line of the part,
-fuzz what takes outside input, check on the bench, fix, and note here
-what was found. Sizes are rough.
+- **Colour in PDFs:** owl shows every colour in a PDF as a grey.
+- **More PDF pictures:** pictures in JPEG 2000, JBIG2 or fax form show as grey boxes in owl. Many scanned books use them, the Internet Archive's among them.
+- **Locked PDFs:** owl doesn't open a PDF locked with a password.
+- **Big EPUB chapters:** owl skips a chapter over 2.5 MB unpacked.
 
-1. ~~**The network's front door** (about 6,000 lines): network card drivers, IP, TCP, DNS, NTP and NTS. Everything a stranger's packet touches first.~~ Done in 1.48.0.
-2. ~~**TLS and certificates** (about 5,000): `tls.c`, `x509.c`, the key exchanges and signatures. Checked against test vectors and the TLS bench.~~ Done in 1.49.0.
-3. ~~**browzer's reading of pages** (about 8,500): HTTP, HTML, CSS, cookies, addresses, playlists (HLS's included).~~ Done in 1.49.0.
-4. **The JavaScript room** (about 10,500): the engine, the page objects, the wall around them.
-5. **Sound decoders** (about 7,500): mp3, mp2, AAC, MP4, Ogg, Vorbis, Opus, FLAC, trackers, HLS's sound pieces (transport stream and MP4 unpacking, in browzer), and the small bit-reading and sound libraries under them. Already fuzzed; this round reads them.
-6. **The wall between apps and the system** (about 2,500): `wall.c`, `apps.c`, every call an app can make, and the apps' side of it (`src/apps/sdk`).
-7. ~~**Disk and files** (about 1,800)~~ Done in 1.49.0: `disk.c`, `fs.c`, `store.c` (STATE.BIN), the inventory app, and the file calls in `wall.c` and the SDK. Done only when every row below names its proof, kept in `test/fstest/evidence/` or a commit:
-   - **Doors:** every way outside bytes get in (a floppy made on another PC: boot sector, FAT, folders; an app's names, paths and buffers; STATE.BIN) listed first. Proof: `doors.txt`.
-   - **Power cut:** QEMU killed at every disk write of a save, new folder, delete, move and STATE.BIN save; after each, the floppy checks clean and the file is wholly old or wholly new. Proof: the run's output.
-   - **Bad floppy:** AFL++ on the mount, find, read and write code with broken FATs, looping chains and odd folder entries. Proof: the run's output and coverage.
-   - **Failure paths:** disk full, read error, floppy pulled, out of memory: an error back, nothing half-written. Proof: an fstest case each.
-   - **Paths:** no name gets out of INVENTORY or onto a system file (`..`, `/`, long names, 8.3 clashes, empty names). Proof: an fstest case each.
-   - **Buffers that cut silently:** each fixed size listed with what happens at its edge. Proof: `buffers.txt`.
-   - **SEI CERT C:** INT30-32, ARR30, STR31, EXP33, MEM30-35, ERR33 read line by line. Proof: `cert.txt`, one line per hit or "none".
-   - **CWE Top 25:** each of the 25 marked as found, fixed or not reachable here, with why. Proof: `cwe.txt`.
-   - **Tools:** gcc -fanalyzer, cppcheck, clang scan-build, ASan and UBSan on fstest. Proof: each tool's output, every warning answered.
-   - **Savings:** nm sizes, dead code, oversized buffers, with RAM and floppy numbers before and after. Proof: `savings.txt`.
-   - **Privacy:** what the files keep about Max (times, journal lines). Proof: `doors.txt`.
-   - **Docs:** the docs about files and STATE.BIN match the code. Proof: the commit.
-   - **Per finding:** a severity, reproduced, checked in 1.48.0, a repo test, and whether it is proven only in QEMU. Trade-offs to Max one by one at the end.
-8. **maelcum and the tape** (about 2,500): reading tapes, sealing, packing.
-9. **The rest of the system** (about 8,500): the boot sector, memory, the screen, keys, the shell, scribe and the inventory.
-10. **The build** (about 4,000): `tools/` and the Makefile, especially anything that writes to a disk, and the generated tables checked against what made them.
-11. **The tests themselves** (about 4,300): `test/`. A test that cannot fail hides bugs.
+### Keyboards
 
-## Security, waiting for a decision
+- **A Yiddish layout people know:** the pointed letters on AltGr are FLOPOS's own arrangement, found in no standard. Look at what Yiddish typists use (the Remington typewriter layout, the phonetic layouts such as Yiddish Klal, where A is אַ and O is אָ) and follow one.
+- **Signs on the keyboard (minor):** ² º ª ¬ ½ ¤ № ₪ type nothing, as the font lacks them.
 
-Nothing at the moment. What was fixed is in Security[^1].
+### The laptop and the system
 
-[^1]: [Security](../design/security.md)
+- **Power, by FLOPOS itself:** the BIOS's power management (APM): switching off, the battery level, and the processor resting when there is nothing to do, measured on the laptop so music and the screen never stutter (about 1-2 KB of floppy). A probe that reads the BIOS's version is already written. Later, a driver of its own for the laptop's power controller.
+- **The laptop's drawing engine:** FLOPOS can let the Chips 65550's own engine copy rows on the screen, but it is switched off, as it made every other row flicker.
+- **Summer time outside Europe:** the clock switches by itself on Europe's dates only; North America's and Australia's are moved by hand in `clock`.
+- **A watchdog for freezes:** a crash shows the "FLOPOS HAS LOST THE THREAD" screen with numbers to report, but a freeze only stands the picture still. A watchdog notices when FLOPOS has stopped moving for some seconds and shows that screen, saying where it got stuck. Both should name the function it stopped in, not only numbers. The wait must be long enough for a slow floppy or a secure handshake. A freeze with interrupts off needs the laptop's own watchdog, if it has one.
+- **Unused ports (minor):** the printer port, infrared and the second serial port have no driver.
+
+### Docs
+
+- **An interactive memory map:** what lies where in FLOPOS's memory, in place of the list that stood in architecture.md and went stale.
+
+## Security Audit
+
+Once FLOPOS is stable to use, it gets another full automated audit, based on the established CWE and
+MITRE ATT&CK frameworks.

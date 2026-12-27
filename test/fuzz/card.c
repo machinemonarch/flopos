@@ -33,6 +33,7 @@ u32  g_cpu_mhz;                          /* 0: hardware waits count turns  */
 volatile u32 g_ticks;
 int  spun(u32 start, u32 turn, u32 us) { (void)start; return turn >= us; }
 void delay_ms(u32 ms) { (void)ms; }
+void pause_frames(u32 ms, u32 late) { (void)ms; (void)late; }
 void serial_print(const char *s) { (void)s; }
 void serial_printf(const char *fmt, ...) { (void)fmt; }
 int  pcic_probe(void) { return 1; }

@@ -1,105 +1,109 @@
 # How it works
 
-A map of FLOPOS from power-on to a web page: which file does what. Every
-source file opens with a comment explaining itself; read that for the
-detail.
+## The laptop
 
-## Booting
+FLOPOS was made for one machine: a Toshiba Satellite Pro 430CDT from 1996.
 
-1. **The boot sector** (`src/boot/boot.S`). Switches to VGA mode 13h and reads two files a track at a time: `SAFFRAN.PIX` into 0x80000, shown as it arrives, then `KERNEL.BIN` into 0x10000. The build writes both files' sector numbers into the boot sector.
-2. **The 16-bit stub** (`src/kernel/start.S`). Measures memory, opens the A20 gate, loads a flat descriptor table and enters 32-bit protected mode.
-3. **`main`** (`src/kernel/main.c`). Starts memory, interrupts, timer, keyboard, serial line, sound, the saved state, the panel, the text and the shell, then switches to 800×600 unless Shift is held. `src/kernel/arrive.c` narrates each step on screen and as `[boot]` lines on the serial line.
-4. **The wizard** (`src/kernel/wizard.c`). A riddle from twenty sentence shapes filled from word lists, chosen by the clock and the cycle counter. Any answer passes.
-5. **The way in** (`src/kernel/cyberdelia.c`). A jingle and a few seconds of ripple, then the main loop: read keys, run commands, draw a frame.
+### Parts
 
-## Memory
+| Part | What is in it | Driver |
+|---|---|---|
+| Processor | Intel Pentium, 120 MHz, no MMX | |
+| Memory | 32 MB | |
+| Screen | 11.3" TFT, 800×600 | |
+| Video | Chips & Technologies 65550, 2 MB | [vga.c](../../src/kernel/vga.c), [vbe.c](../../src/kernel/vbe.c) |
+| Recorded sound | ESS 688 AudioDrive, for music files, CDs and radio | [audio.c](../../src/kernel/audio.c) |
+| FM music | Yamaha YMF262 (OPL3) | [sound.c](../../src/kernel/sound.c) |
+| Keyboard | Built in | [kbd.c](../../src/kernel/kbd.c) |
+| Pointing stick | AccuPoint | Not used |
+| Floppy | 1.44 MB, external, on a port of its own | [fdc.c](../../src/kernel/fdc.c) |
+| Hard disk | IDE. Mine is a CompactFlash card in an adapter. | [ata.c](../../src/kernel/ata.c) |
+| CD drive | Slim TEAC, IDE | [ata.c](../../src/kernel/ata.c) |
+| Network | 3Com 3C589D, a PC Card, 10BASE-T | [el3.c](../../src/kernel/el3.c) |
 
-- **0x10000:** The boot stub and the real-mode thunk every BIOS call goes through, which must stay in the first 64 KB. The rest of the kernel is loaded behind it, then copied up to 1 MB at start (`start.S`).
-- **0x70000:** The disk buffer, below 1 MB where the BIOS can reach it.
-- **1 MB:** The kernel: code, data and variables (`linker.ld`).
-- **After the kernel:** The heap: screen buffers, tables, network buffers, the wizard's model. It only ever grows.
-- **12 MB to 24 MB:** The app area, the only memory an app can touch.
-- **24 MB to 31 MB:** The script room (`src/room/`), walled off from the app.
+### Ports
 
-ROOM.BIN, the apps, OZZY.PIX and ROOTS.DAT are packed on the floppy (deflate in zlib's wrapper, behind "FLZ1" and the size; `tools/build/mkimage.py`). The kernel reads one into the top of its area and unpacks it from the bottom (`src/kernel/inflate.c`), checking the checksum; a plain file loads as before. KERNEL.BIN keeps its front part plain (`.stub16`, `.lowtext`, `.lowdata`: a second copy of the unpacker) and packs the rest, which `start.S` unpacks up to 1 MB. SAFFRAN.PIX stays plain: the boot sector draws it.
-- **0x7000000:** The video card's frame buffer.
+| Port | What it is | Driver |
+|---|---|---|
+| PC Card slots | PCMCIA 2.01, 16-bit: two Type II cards or one Type III | [pcic.c](../../src/kernel/pcic.c) |
+| Serial | 9-pin, COM1, 16550 compatible | [serial.c](../../src/kernel/serial.c) |
+| Sound | Headphones, microphone and line-in, 3.5 mm | [audio.c](../../src/kernel/audio.c) |
+| PS/2 | One, for a keyboard or a mouse | No mouse driver |
+| Parallel | 25-pin, ECP | Not used |
+| Infrared | IrDA 1.0, 115.2 kbps | Not used |
+| Monitor | VGA, 15-pin | Not used |
 
-Paging is on, with 4 MB pages mapping every address to itself; only the
-app area is open to apps. It is switched off during each BIOS call
-(`src/kernel/wall.c`). FLOPOS needs at least 3 MB in all.
+## How it fits together
 
-## Interrupts, time and keys
+One kernel runs the machine: the screen, keyboard, sound, disks, network and encryption.\
+Three things run outside it, each walled off in memory of its own:
 
-- **`isr.S`, `idt.c`:** Exceptions and hardware interrupts. A crash prints its registers down the serial line, then on a panic screen.
-- **`time.c`:** The 8254 timer at 1000 Hz, every fourth tick the system's. A watchdog restarts the timer if it stops for 100 ms of cycle time.
-- **`kbd.c`, `keymap.c`, `kbpick.c`:** The keyboard, the layouts (`src/kernel/gen/keymaps.c`, made by `tools/build/mkkeymap.py`), dead keys, Alt+Shift between alphabets, and the Ctrl+Shift+F1 picker.
-- **Characters are ints:** FLOPOS's own codes below 0x100, Unicode above (`flopos.h`). In a C string a wide one is four bytes starting with `CH_WIDE_ESC`. Hebrew is reordered only when drawn (`bidi_order` in `draw.c`).
+| Walled off | What it does |
+|---|---|
+| Apps | browzer, scribe and the others. Only one is open at a time, and it is loaded when you open it. |
+| The music player | Keeps the music playing while you open, use and close apps. |
+| The script room | Runs JavaScript for browzer, and can talk to nothing else. |
 
-## Borrowing the BIOS
+They must ask the kernel for everything they need. One that breaks is closed, and FLOPOS carries on.\
+Read more in [making-apps.md](../development/making-apps.md#the-wall).
 
-The BIOS does the floppy (`INT 13h`), video modes (`INT 10h`, VESA),
-memory size and power off (`INT 15h`). FLOPOS drops to real mode for each
-call (`src/kernel/bios.S`), always through `bios_int` in
-`src/kernel/bioscall.c`, which hands the interrupt controllers and timer
-to the BIOS, makes the call, takes them back, credits the clock with the
-time away, and drops input garbled in between.
+The drivers are part of the kernel: their code is in `src/kernel/`, and on the floppy they are in `KERNEL.BIN`.\
+Once FLOPOS has started, it only uses the laptop's BIOS to set the video mode, read the battery,\
+switch off, and reach the floppy if its own driver fails.
 
-## The screen
+## The floppy image
 
-- **`vga.c`:** Frames are composed in memory and only changed rows are sent to the card, capped at about 30 a second. If 800×600 is far too slow at the start, it drops to 320×200.
-- **`vbe.c`, `panel.c`:** The video BIOS's modes; the 65550's panel registers for `wide` and for putting the panel back after the switch.
-- **`mood.c`:** The moving background, worked out at half size and dithered; its brightness follows the music.
-- **`term.c`:** Draws every character by hand: a scrollback grid, four text faces (`squint`), shadows, and a window layer with bold, italic and underline for menus and apps.
-- **`line.c`, `shell.c`, `voice.c`, `ui.c`:** The line editor, the command table, every sentence FLOPOS says, and keys for menus.
-- **`banana.c`, `vortex.c`, `arrive.c`:** The banana, `whaaat`, and the boot and goodbye narration over Saffran and Ozzy.
+![The files on the FLOPOS 2.0 floppy, drawn sector by sector](../images/floppy-map.png)
 
-No floating point in the system: `mathx.c` has integer sines and roots.
+The 2.0 floppy: One square is one sector, 512 bytes.\
+`python3 tools/docs/floppymap.py` draws it again from `dist/flopos.img`.
 
-## Sound
+### Files on the floppy
 
-- **`sound.c`:** A step sequencer on the OPL2 FM chip, or the PC speaker, run from the timer.
-- **`audio.c`:** Recordings: the Sound Blaster plays a 16 KB buffer by DMA, looping, and the timer refills it from a queue apps write into (about six seconds). No card interrupt is used. `audio_listen` runs it the other way, for maelcum's tapes.
+| File | What it is |
+|---|---|
+| `SAFFRAN.PIX`<br>`KERNEL.BIN` | The boot picture and the system.<br>Each is in one unbroken run of sectors whose position is written into the boot sector. |
+| `OZZY.PIX` | Ozzy, shown on `bye` and `reboot`. |
+| `PLAYER.BIN` | The music player behind the inventory, the HUD and songs browzer downloads.<br>Live radio in browzer plays without it. |
+| `*.APP` | The programs: browzer, decreasemehere, inventory, maelcum, owl, scribe and stereo. |
+| `ROOM.BIN` | The memory-isolated JavaScript engine used by browzer. |
+| `WIZARD.WIZ` | The wizard's soul (model). |
+| `ROOTS.DAT` | The trusted authorities, with Mozilla's date and name limits.<br>Remade at every release by [mkroots.py](../../tools/build/mkroots.py) from Mozilla's own files. |
+| `WITHDRAW.DAT` | The authority certificates Mozilla has withdrawn, as fingerprints.<br>Made together with `ROOTS.DAT`. |
+| `JOURNAL.TXT`<br>`STATE.BIN`<br>`BOOKMARK.TXT`<br>`SITES.TXT`<br>`OWL.TXT` | The journal: what was written down, and the words FLOPOS did not know.<br>The settings, and how many times FLOPOS has started.<br>browzer's bookmarks.<br>The sites browzer may run scripts on.<br>Where each book was left in owl, and its bookmark.<br>Each is made at full size, so FLOPOS writes it in place. |
+| `INVENTORY` | The user's folder, empty in a new image. |
+| `HELP.TXT` | What `WORD help` shows, from `data/help.txt`. |
+| `GIBSON.RAW`<br>`HUDON.RAW`, `HUDOFF.RAW` | The key hit and the HUD's chimes. |
+| `KERNEL.SYM` | The kernel's function names, for the HUD. |
 
-## The wizard's words
+## Hardware: A deeper look at the specs
 
-`src/kernel/wizsay.c` runs a small transformer (about 240,000 byte-sized
-weights) from `WIZARD.WIZ`, read once at boot. It is the one kernel file
-that uses the FPU. A line is made a piece at a time, handing the machine
-back between layers so frames keep coming. The shell calls it only when
-nothing else understood a word. Training: Training the wizard[^1].
+### The chips
 
-## The floppy
+| Part | Details |
+|---|---|
+| Video modes | VESA 2.0. FLOPOS uses mode 103: 800×600 in 256 colours, the panel's own size.<br>If that fails, it uses plain VGA at 320×200.<br>The card also has 640×400 (mode 100), 640×480 (101) and 1024×768 (105). |
+| Video memory | One flat piece at 0x7000000. FLOPOS draws every pixel itself. |
+| Colours | The panel shows six bits each of red, green and blue. |
+| The `wide` command | Stretches 320×200 over the panel through the 65550's own registers.<br>They sit behind ports 0x3D0 and 0x3D1. Any mode change through the BIOS resets them. |
+| ESS 688 | 16-bit stereo at 44,192 samples a second, by DMA on channel 1.<br>Its crystal can't make exactly 44,100, so FLOPOS converts the sound to fit. |
+| Yamaha YMF262 | Answers at port 0x388. |
+| Floppy controller | Has no buffer (FIFO) of its own. |
+| PC Card controller | Works like an Intel 82365SL, at port 0x3E0. |
 
-An ordinary FAT12 disk in two parts. The system's own files are only read,
-or overwritten in place at their built size; the top folder is never
-written. Everything of the user's is in `INVENTORY`, where FLOPOS does the
-whole of FAT12, in an order a power cut cannot turn into a broken disk
-(see Techniques[^2]).
+### Quirks
 
-- **`disk.c`:** Sectors through the BIOS, via the buffer at 0x70000.
-- **`store.c`:** `JOURNAL.TXT` (plain text) and `STATE.BIN` (512 bytes of settings, each with a checksum), found by name at every start and written in place.
-- **`fs.c`:** FAT12: finding and reading files, writing system files in place, and the inventory (`inv_` calls).
-- **`apps.c`:** Loads `NAME.APP` (see Making apps[^3]).
+| Quirk | What FLOPOS does |
+|---|---|
+| Asked for the memory size (`INT 15h`, `AX=E801`),<br>the BIOS reports success and a size of zero. | Takes zero as no answer, and asks in an older way (`AH=88h`). |
+| The BIOS needs the interrupt controllers and<br>the timer set its own way. Otherwise the clock stops. | Hands them over before each BIOS call and takes them back after.<br>Every call goes through [bioscall.c](../../src/kernel/bioscall.c). |
+| The BIOS stops everything while it reads<br>the floppy, up to 0.4 seconds at a time. | Uses its own floppy driver, so the music keeps playing. |
 
-## The serial line
+## Read more
 
-`src/kernel/serial.c`: COM1 at 115200. Everything printed is copied there,
-and typing there is fed in as keys.
-
-## The network
-
-- **`pcic.c`:** The PC Card slots and each card's self-description.
-- **`el3.c`, `ne2000.c`, `net.c`:** The 3Com 3C589, the emulator's NE2000, and one interface for both. The timer empties the card into a 48-frame queue.
-- **`ip.c`:** ARP, IPv4, ICMP, UDP, DHCP, DNS.
-- **`tcp.c`:** TCP with a 16-segment window and SACK.
-- **`conn.c`:** One connection for apps: lookup, TCP, and TLS with the certificate check.
-- **`tls.c`:** TLS 1.3 and 1.2, client side. See Security[^4].
-- **`nts.c`, `clockui.c`:** The clock's time from the network, signed (NTS), and the `clock` menu.
-- **`netui.c`:** The `network` menu.
-- **`src/apps/browzer/`:** HTTP, HTML, CSS and the script room's door.
-- **`src/room/`:** The JavaScript engine, run walled off in its own memory.
-
-[^1]: [Training the wizard](../development/training-the-wizard.md)
-[^2]: [Techniques](techniques.md)
-[^3]: [Making apps](../development/making-apps.md)
-[^4]: [Security](security.md#encryption)
+| Page | What it covers |
+|---|---|
+| [building.md](../development/building.md) | Building the image, and what is in each folder of the project. |
+| [making-apps.md](../development/making-apps.md) | Writing an app, and what the wall lets it do. |
+| [protections.md](protections.md) | The encryption, the wall, and what else keeps FLOPOS safe. |
+| [references.md](../project/references.md) | The standards and datasheets FLOPOS was written from, and the files that follow them. |

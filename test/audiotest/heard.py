@@ -3,7 +3,7 @@
 
     test/audiotest/heard.py SOUND.WAV FILE
 
-SOUND.WAV is test/bench/run.py's recording of the Sound Blaster (run it
+SOUND.WAV is test/bench/bench.py's recording of the Sound Blaster (run it
 with --listen S); FILE is what browzer played.  FILE is decoded on this PC
 by FLOPOS's own decoders (build/audiotest/decode, which codecs.py builds),
 and each second of the recording is looked for in it.  Prints how many
