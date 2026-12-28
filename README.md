@@ -46,7 +46,7 @@ FLOPOS is not meant to be your daily-driver operating system. It is designed [wi
 | **Everything is its own** | The boot sector, the kernel, the drivers, the network stack and the encryption<br>are all rendered from scratch.<br><br>[![A map of the floppy, every file in its own colour](docs/images/feature-own.png)](docs/images/floppy-map.png) |
 | **Post-quantum encryption** | Secure websites open over TLS 1.3 with post-quantum key exchange, wherever the site<br>supports it. That's Post-Quantum Cryptography on a 120 MHz CPU! And it [works](docs/design/protections.md#post-quantum-key-exchange).<br><br>[![Cloudflare's test page saying the connection is post-quantum secure](docs/images/feature-post-quantum.png)](docs/images/browzer-post-quantum.png) |
 | **JavaScript** | Web pages' scripts run in FLOPOS's own engine, [walled](docs/design/protections.md#the-wall-memory-protection) off from everything else<br>and only on the sites you allow.<br><br>[![The Mandelbrot set, drawn by a web page's script](docs/images/feature-javascript.png)](docs/images/browzer-javascript.png) |
-| **An LLM on the floppy** | [The wizard](docs/development/training-the-wizard.md) who guards the shell is a tiny language model that runs on the laptop itself.<br>Type a command that doesn't exist, and he will guide you with his finite wisdom.<br><br>[![The wizard answering four questions](docs/images/feature-wizard.png)](docs/images/wizard-answers.png) |
+| **A TLM on the floppy** | [The wizard](docs/development/training-the-wizard.md) who guards the shell is a Tiny Language Model that runs on the laptop itself.<br>Type a command that doesn't exist, and he will guide you with his finite wisdom.<br><br>[![The wizard answering four questions](docs/images/feature-wizard.png)](docs/images/wizard-answers.png) |
 | **Web radio and music** | It plays MP3, AAC, Ogg Vorbis, Opus, FLAC, tracker songs and music CDs.<br><br>[![A radio station playing in browzer](docs/images/feature-radio.png)](docs/images/browzer-radio-bulgaria.png) |
 | **Cassette backups** | Your files become sound on an ordinary audio cassette, encrypted if you like.<br><br>[![maelcum ready to write a tape](docs/images/feature-cassette.png)](docs/images/maelcum-write.png) |
 | **Memory protection** | Every app runs behind a [wall](docs/design/protections.md#the-wall-memory-protection). One that crashes is closed, and FLOPOS carries on.<br><br>[![An app closed for reaching outside its own memory](docs/images/feature-wall.png)](docs/images/wall.png) |
@@ -229,7 +229,7 @@ Details in [Building](docs/development/building.md).
 | [Testing](docs/development/testing.md) | The emulator, the tests, and testing on the real laptop. |
 | [Making apps](docs/development/making-apps.md) | Programs that live on the floppy beside the system. |
 | [Releasing](docs/development/releasing.md) | Version numbers, the changelog, making a release. |
-| [Training the wizard](docs/development/training-the-wizard.md) | How his model is taught. |
+| [Training the wizard](docs/development/training-the-wizard.md) | How his TLM is taught. |
 
 ### System Design
 

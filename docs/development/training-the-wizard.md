@@ -1,7 +1,6 @@
 # Training the wizard
 
-The wizard's model is trained on a PC. Only the finished file, `data/wizard.wiz`, goes on the floppy.\
-That file is in the repository, so building FLOPOS needs none of this.
+The wizard is a Tiny Language Model (TLM), trained on a PC. Only the finished file, `data/wizard.wiz`, goes on the floppy, and since that file is in the repository, building FLOPOS needs none of this.
 
 ## Contents
 
@@ -10,13 +9,13 @@ That file is in the repository, so building FLOPOS needs none of this.
 | [What you need](#what-you-need) | |
 | [Usage examples](#usage-examples) | [Train a new wizard](#train-a-new-wizard) · [Try him in the emulator](#try-him-in-the-emulator) |
 | [The tools](#the-tools) | |
-| [How he is made](#how-he-is-made) | [What he reads](#what-he-reads) · [The model](#the-model) · [Marks in his lines](#marks-in-his-lines) |
+| [How he is made](#how-he-is-made) | [What he reads](#what-he-reads) · [The TLM](#the-tlm) · [Marks in his lines](#marks-in-his-lines) |
 
 ## What you need
 
 | Thing | Used by | Used for |
 |---|---|---|
-| PyTorch | [train.py](../../tools/wizard/train.py) | Training the model. |
+| PyTorch | [train.py](../../tools/wizard/train.py) | Training the TLM. |
 | numpy | [check.py](../../tools/wizard/check.py) · [speak.py](../../tools/wizard/speak.py)<br>[enginetest.py](../../tools/wizard/enginetest.py) | Working out the wizard's scores in Python on Linux. |
 | An internet connection | [corpus.py](../../tools/wizard/corpus.py) | Fetching two books from Project Gutenberg. |
 | A graphics card | [train.py](../../tools/wizard/train.py) | Speeds up training. Without one, the CPU does it. |
@@ -32,7 +31,7 @@ python3 -m venv ~/.cache/flopos-wizard/venv
 
 ### Train a new wizard
 
-The books and the model stay in `~/.cache/flopos-wizard`, outside the repository.
+The books and the TLM stay in `~/.cache/flopos-wizard`, outside the repository.
 
 1. Set a variable for the folder:
 
@@ -53,7 +52,7 @@ The books and the model stay in `~/.cache/flopos-wizard`, outside the repository
    tools/wizard/voice.py $W/corpus
    ```
 
-4. Train the model, a small transformer, on all those lines. It is saved as `wizard.bin`, in the form FLOPOS reads:
+4. Train the TLM, a small transformer, on all those lines. It is saved as `wizard.bin`, in the form FLOPOS reads:
 
    ```sh
    $W/venv/bin/python tools/wizard/train.py $W/corpus $W/wizard.bin
@@ -107,7 +106,7 @@ All in `tools/wizard/`. Each prints `ok` or `FAILED`, apart from `speak.py`, whi
 |---|---|
 | [corpus.py](../../tools/wizard/corpus.py) | Fetches the complete Shakespeare and the Jargon File.<br>Makes each a file of single sentences, one on each line. |
 | [voice.py](../../tools/wizard/voice.py) | Writes the wizard's own lines, in seven flavours. |
-| [train.py](../../tools/wizard/train.py) | Learns a small vocabulary of word pieces and trains the model on a mix of the lines.<br>`--steps N` sets how long it trains. Without it, 30,000 steps. |
+| [train.py](../../tools/wizard/train.py) | Learns a small vocabulary of word pieces and trains the TLM on a mix of the lines.<br>`--steps N` sets how long it trains. Without it, 30,000 steps. |
 | [check.py](../../tools/wizard/check.py) | Has him say 300 lines and measures them: they end, use real words,<br>don't repeat and don't recite the books. The file must fit its share of the floppy.<br>`-v` prints every figure. |
 | [speak.py](../../tools/wizard/speak.py) | Has him say lines, scoring them the way FLOPOS does.<br>`--riddle` has him ask riddles. |
 | [enginetest.py](../../tools/wizard/enginetest.py) | Checks FLOPOS's engine, [wizsay.c](../../src/kernel/wizsay.c), against `speak.py`, score by score. |
@@ -121,7 +120,7 @@ Shakespeare and the Jargon File, given a twentieth of the training. He can only 
 
 The flavours' inspirations are credited in [references.md](../project/references.md#inspiration-for-the-wizard).
 
-### The model
+### The TLM
 
 A transformer of about 240,000 weights: 512 word pieces, 3 layers, 96 wide, 64 pieces of memory.\
 Each weight is one byte, so the file is under 256 KB. The last fifth of training is done already rounded.

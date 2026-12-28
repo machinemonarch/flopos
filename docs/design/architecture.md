@@ -67,7 +67,7 @@ The 2.0 floppy: One square is one sector, 512 bytes.\
 | `PLAYER.BIN` | The music player behind the inventory, the HUD and songs browzer downloads.<br>Live radio in browzer plays without it. |
 | `*.APP` | The programs: browzer, decreasemehere, inventory, maelcum, owl, scribe and stereo. |
 | `ROOM.BIN` | The memory-isolated JavaScript engine used by browzer. |
-| `WIZARD.WIZ` | The wizard's soul (model). |
+| `WIZARD.WIZ` | The wizard's soul (TLM). |
 | `ROOTS.DAT` | The trusted authorities, with Mozilla's date and name limits.<br>Remade at every release by [mkroots.py](../../tools/build/mkroots.py) from Mozilla's own files. |
 | `WITHDRAW.DAT` | The authority certificates Mozilla has withdrawn, as fingerprints.<br>Made together with `ROOTS.DAT`. |
 | `JOURNAL.TXT`<br>`STATE.BIN`<br>`BOOKMARK.TXT`<br>`SITES.TXT`<br>`OWL.TXT` | The journal: what was written down, and the words FLOPOS did not know.<br>The settings, and how many times FLOPOS has started.<br>browzer's bookmarks.<br>The sites browzer may run scripts on.<br>Where each book was left in owl, and its bookmark.<br>Each is made at full size, so FLOPOS writes it in place. |
