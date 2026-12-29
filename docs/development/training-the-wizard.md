@@ -9,7 +9,7 @@ The wizard is a Tiny Language Model (TLM), trained on a PC. Only the finished fi
 | [What you need](#what-you-need) | |
 | [Usage examples](#usage-examples) | [Train a new wizard](#train-a-new-wizard) · [Try him in the emulator](#try-him-in-the-emulator) |
 | [The tools](#the-tools) | |
-| [How he is made](#how-he-is-made) | [What he reads](#what-he-reads) · [The TLM](#the-tlm) · [Marks in his lines](#marks-in-his-lines) |
+| [How he is made](#how-he-is-made) | [What he reads](#what-he-reads) · [The TLM](#the-tlm) · [His weights](#his-weights) · [Marks in his lines](#marks-in-his-lines) |
 
 ## What you need
 
@@ -115,19 +115,36 @@ All in `tools/wizard/`. Each prints `ok` or `FAILED`, apart from `speak.py`, whi
 
 ### What he reads
 
-Seven sets of lines written for FLOPOS in `voice.py`, evenly mixed, and two public-domain books:\
-Shakespeare and the Jargon File, given a twentieth of the training. He can only babble in their manner.
+Seven sets of lines written for FLOPOS in `voice.py`, evenly mixed, make up 95% of his training.\
+The other 5% is two public-domain books, Shakespeare and the Jargon File. He can only babble in their manner.
 
 The flavours' inspirations are credited in [references.md](../project/references.md#inspiration-for-the-wizard).
 
 ### The TLM
 
-A transformer of about 240,000 weights: 512 word pieces, 3 layers, 96 wide, 64 pieces of memory.\
-Each weight is one byte, so the file is under 256 KB. The last fifth of training is done already rounded.
+He is a transformer of about 240,000 weights. He writes a line by guessing the next word piece from the ones he has already written, and goes on until the line ends.
 
+| Part | Size | What it does |
+|---|---|---|
+| Vocabulary | 512 word pieces | Holds everything he can write with. Common words such as "kettle"<br>are one piece, and he puts the others together from several. |
+| Width | 96 numbers | Every word piece is turned into a list of 96 numbers,<br>and those lists are what he calculates with. |
+| Layers | 3 | Work on those numbers one after the other,<br>each building on the result of the one before. |
+| Attention heads | 4 in each layer | Look back at the pieces already written and pick out the ones that matter.<br>Each head works with 24 of the 96 numbers. |
+| Feed-forward | 128 wide | Works on each piece by itself, after the heads of that layer. |
+| Context | 64 pieces | Limits how far back he can see, and how long a line can get. |
+
+No head has a job of its own that can be named. The first layer mostly looks at the last few pieces, and the other two look further back along the line.
+
+### His weights
+
+Each weight is stored as int8, which is one byte, and each row of weights shares one scale to multiply them by. That makes the file about 253 KB, where ordinary four-byte weights would take 944 KB of the floppy. FLOPOS turns them back into four-byte numbers in memory when it starts.
+
+Rounding the weights to one byte can make a model worse. The last fifth of the training is therefore quantization-aware, which means that it is done with the weights already rounded, so that he learns to cope with it.
+
+The file is in a format of its own, described at the top of [wizsay.c](../../src/kernel/wizsay.c).
 ### Marks in his lines
 
 | Mark | What it means |
 |---|---|
-| `@` | FLOPOS puts the typed word here. |
+| `@` | FLOPOS puts the typed word here. He never reads it himself. |
 | A lone `?` at the start | The line is a riddle.<br>The lock screen starts him on that piece and leaves it unsaid. |
