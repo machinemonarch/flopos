@@ -15,6 +15,7 @@ the last lines the build printed.
 | [Make commands](#make-commands) | [Settings](#settings) |
 | [What the build checks](#what-the-build-checks) | |
 | [What is in the project](#what-is-in-the-project) | [Folders](#folders) · [The build's tools](#the-builds-tools) |
+| [Printing the floppy's label](#printing-the-floppys-label) | [Print settings](#print-settings) · [Print it from a PDF viewer](#print-it-from-a-pdf-viewer)<br>[Print it with one command](#print-it-with-one-command) · [Put it on the floppy](#put-it-on-the-floppy)<br>[Change the size](#change-the-size) · [Tested with](#tested-with) |
 
 ## What you need
 
@@ -156,7 +157,7 @@ Every file has one home, by what it is.
 | `data/` | What goes on the floppy beside the system: Saffran and Ozzy, the trusted authorities,<br>the wizard's words, the help text, the key hit and the HUD's chimes. |
 | `tools/build/` | What the build runs, and what makes `gen/` and `data/`.<br>See [The build's tools](#the-builds-tools). |
 | `tools/docs/` | [floppymap.py](../../tools/docs/floppymap.py) draws the map of the floppy in [architecture.md](../design/architecture.md#the-floppy-image).<br>[reviewpage.py](../../tools/docs/reviewpage.py) makes a page of the docs to read and comment on. |
-| `tools/floppy/` | Writing a real floppy: `writefloppy.sh`, `keepfiles.sh` (carries your files over)<br>and the udev rule. |
+| `tools/floppy/` | Writing a real floppy: `writefloppy.sh`, `keepfiles.sh` (carries your files over)<br>and the udev rule. Also the floppy's label. See [Printing the floppy's label](#printing-the-floppys-label). |
 | `tools/laptop/` | `wire.py`, the serial line, and the tools for testing on the laptop, listed in [testing.md](testing.md). |
 | `tools/release/` | Version numbers and release notes. |
 | `tools/wizard/` | Training the wizard. See [training-the-wizard.md](training-the-wizard.md). |
@@ -193,3 +194,69 @@ or a newer list of trusted authorities. What they make is kept in git, so `make`
 | [mkfir.py](../../tools/build/mkfir.py) | `fir.h`: the music player's filter, which fits CD music to the sound card's rate. |
 | [mkpdftab.py](../../tools/build/mkpdftab.py) | `pdftab.h`: the PDF library's tables: hash constants, encodings, letter names and widths. |
 | [mkrastertab.py](../../tools/build/mkrastertab.py) | `tables.h`: the font names and letter widths the drawing library needs for PDFs.<br>Needs Python's fontTools and ReportLab. |
+
+## Printing the floppy's label
+
+[![The floppy's label: FLOPOS 2.0, The Cyberdelic OS, Disk 1 of 1, two steps to start it and a QR code to www.flopos.org](../../tools/floppy/label-small.png)](../../tools/floppy/label.png)
+
+[label.pdf](../../tools/floppy/label.pdf) is an A4 page with eight labels of 72 x 54 mm. You need a colour printer and self-adhesive A4 sheets made for that kind of printer, where the whole sheet is a single sticker.
+
+### Print settings
+
+| Setting | What to choose |
+|---|---|
+| Paper type | Labels, or heavy paper if your printer doesn't have it. |
+| Page scaling | None, or 100%.<br>Shrinking or fitting to the printable area makes the labels too small. |
+| Paper size | A4. |
+| Two-sided | Off. |
+| Colour | On. |
+
+### Print it from a PDF viewer
+
+1. Open `label.pdf`, press Ctrl+P and choose the settings above. In several Linux viewers the page scaling is on a tab of its own, called **Page Handling**.
+2. Print it on plain paper first. That also shows which way up a sheet goes in the tray.
+3. Measure the line at the top of the printed page with a ruler. If it isn't 100 mm long, the page was scaled.
+4. Put one label sheet in the tray and print again.
+
+### Print it with one command
+
+On Linux this prints the page with every setting filled in:
+
+```sh
+lp -d [YOUR-PRINTER] -o PageSize=A4 -o MediaType=Labels -o Duplex=None \
+   -o ColorModel=RGB -o print-scaling=none tools/floppy/label.pdf
+```
+
+Put your printer's name in place of `[YOUR-PRINTER]`. This lists the printers you have:
+
+```sh
+lpstat -e
+```
+
+Your printer can have other names for its settings. This shows them:
+
+```sh
+lpoptions -p [YOUR-PRINTER] -l
+```
+
+### Put it on the floppy
+
+Cut the label out along the inside of the black line and stick it in the floppy's recess, with the rounded corners towards the shutter.
+
+### Change the size
+
+The recess for the label differs a little from one make of floppy to another, so measure yours. [label.py](../../tools/floppy/label.py) draws the page anew in the size you give it. It needs Python's numpy and Pillow, and the URW fonts (Debian and Ubuntu: `fonts-urw-base35`).
+
+**Example: a label of 70 x 52 mm.** The files go into `build/label/`:
+
+```sh
+python3 tools/floppy/label.py build/label 70 52
+```
+
+### Tested with
+
+| What | Which |
+|---|---|
+| Printer | HP Color LaserJet Pro MFP M281fdw, sheets in Tray 2 with the side to be printed up. |
+| Label sheets | TopStick 8720. |
+| Floppy | TDK MF-2HD. Its recess is 72.5 x 55 mm. |

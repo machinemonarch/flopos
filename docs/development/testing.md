@@ -36,6 +36,7 @@ What a build needs is in [building.md](building.md). The tests and the emulator 
 | Pillow | [mksplash.py](../../tools/build/mksplash.py) | Turning a photograph into a boot picture in `data/`. |
 | | [mkhangul.py](../../tools/build/mkhangul.py) | Previewing the Korean letters. |
 | | [floppymap.py](../../tools/docs/floppymap.py) | Drawing the map of the floppy for the docs. |
+| | [label.py](../../tools/floppy/label.py) | Drawing the floppy's label. It needs numpy as well. |
 | | [jpegtest.py](../../test/jpegtest/jpegtest.py) | Making JPEG pictures, and comparing FLOPOS's reading of them. |
 | | [fuzz.py](../../test/fuzz/fuzz.py) | Making all its other pictures, in every format browzer and owl read. |
 | | [mkbooks.py](../../test/owltest/mkbooks.py) | Making the pictures in owl's test books. |

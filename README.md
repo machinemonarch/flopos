@@ -3,7 +3,7 @@
 The Cyberdelic OS that fits on a 1.44MB floppy. Built with AI and rigorously tested on a Toshiba Satellite Pro 430CDT by me, a [real mensch](https://machinemonarch.com).
 
 <p align="center">
-  <img src="docs/images/floppy.png" alt="The FLOPOS 2.0 floppy disk, Disk 1 of 1" width="360">
+  <img src="docs/images/floppy-disk.png" alt="The FLOPOS 2.0 floppy disk, Disk 1 of 1" width="360">
 </p>
 
 ## What it runs on
