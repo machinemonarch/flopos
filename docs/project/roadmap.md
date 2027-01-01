@@ -17,6 +17,7 @@ CHANGELOG.
 ### browzer
 
 - **Say what is happening:** browzer's status line says what it is doing, as the wire does (looking up, connecting, the secure handshake, loading, and how far a page's scripts have got); every app the same, so nobody wonders whether it froze.
+- **A second try when a certificate authority doesn't answer:** browzer asks once whether a certificate still stands. With no answer it refuses the page, and for five minutes every reload fails without asking again, which the page doesn't say. It should ask again at once, and tell when nobody answers.
 - **Scrolling a page while it loads:** today nothing can be scrolled until the new page is laid out. The page should be drawn as it arrives and scroll at once, and the picked link stay picked while content above or below it comes in.
 - **File uploads in forms:** browzer can't send a file from a disk with a form yet.
 - **Fractions on pages (minor):** ¼, ½ and ¾ show as `?` in browzer (Wikipedia's "5¼-inch" reads "5?-inch").
