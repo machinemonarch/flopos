@@ -22,6 +22,14 @@
  * copy never reaches before the first pixel or past the last, and nothing
  * is written but in the memory handed over.  Reading past a stream's end
  * reads zeros and is found at the next row: a damaged picture.
+ *
+ * Where this comes from.  Written for FLOPOS from RFC 6386 (lossy) and
+ * RFC 9649 (lossless), but for one piece: the reader of a block's
+ * coefficients (block() below, with its band and cat tables) follows
+ * GetCoeffs and GetLargeValue in libwebp's src/dec/vp8_dec.c (Copyright
+ * (c) 2010, Google Inc., under the BSD licence in
+ * licenses/BSD-3-Clause-libwebp.txt), where the RFC walks a tree.  The
+ * fixed tables in vp8tab.h are the RFCs' own.
  * ===========================================================================
  */
 #include "webp.h"
@@ -729,7 +737,8 @@ static const u8 cat3[] = { 173, 148, 140, 0 }, cat4[] = { 176, 155, 140, 135, 0 
 
 /* One block's coefficients from position `first`, times their steps (dq:
  * dc, ac), into out.  0 if it ended at once; else 1, and 2 if any but the
- * first came. */
+ * first came.  The unrolled reading follows libwebp's GetCoeffs (see the
+ * top of the file). */
 static int block(Bd *b, int type, int ctx, const int *dq, s16 *out, int c)
 {
     const u8 *p = V->coef[type][band[c]][ctx];

@@ -3,7 +3,10 @@
  * and to the left (section 11.5), the coefficients' update and starting
  * probabilities (13.4, 13.5) and the quantizer steps (14.1); and RFC
  * 9649's distance codes of the nearby pixels (3.6.2.2.1), each written
- * (rows up) << 4 | (columns left + 7). */
+ * (rows up) << 4 | (columns left + 7).  RFC 6386 prints its tables in the
+ * source of its reference decoder: Copyright (c) 2010, 2011, Google Inc.,
+ * under the BSD licence of its section 20.26
+ * (licenses/BSD-3-Clause-RFC-6386.txt).  Only the numbers were taken. */
 static const u8 kf_bmode[900] = {
     231,120,48,89,115,113,120,152,112,152,179,64,126,170,118,46,70,95,
     175,69,143,80,85,82,72,155,103,56,58,10,171,218,189,17,13,152,

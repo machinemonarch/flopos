@@ -14,9 +14,14 @@ Getting online needs a 3Com 3C589 PC Card on a real PC, or an NE2000 network car
 
 ## Philosophy
 
-* It does not build on code from any GNU/Linux project.
-* No dedicated helper services: What runs locally must be computed by the laptop itself.
-* Besides [these tables](licenses/THIRD-PARTY.txt), it does not use code from any other open-source project.
+* **The constraints are the point.** One floppy, one 1996 laptop. No outside machine does FLOPOS's computing for it.
+* **Clean provenance.** Rendered from scratch against published standards, which the [references](docs/project/references.md) credit. No code from any GNU/Linux project, and nothing proprietary. Where a standard explicitly calls for another project's code, FLOPOS follows it. Whatever comes from other open-source projects is [credited](licenses/THIRD-PARTY.txt), with its licence.
+* **JavaScript only where allowed, and walled off.** None runs until you allow a site. Then it runs in an isolated JavaScript engine room, and every request it makes goes through one door browzer checks.
+* **Ask before anything risky.** Features that open the machine to the outside world are discussed first.
+* **The nice things are the default.** You shouldn't need a command to get the good version.
+* **Never freeze.** A feature may arrive rough; the machine may not hang.
+* **Everything it keeps is readable anywhere.** A normal DOS disk, plain-text journal, Markdown documents. The exception is what you choose to encrypt.
+* **Every release is numbered, kept and described** in [CHANGELOG.md](CHANGELOG.md).
 
 ## Why
 
@@ -43,7 +48,7 @@ FLOPOS is not meant to be your daily-driver operating system. It is designed [wi
 
 | Feature | What it does |
 |---|---|
-| **Everything is its own** | The boot sector, the kernel, the drivers, the network stack and the encryption<br>are all rendered from scratch.<br><br>[![A map of the floppy, every file in its own colour](docs/images/feature-own.png)](docs/images/floppy-map.png) |
+| **Everything is its own** | The boot sector, the kernel, the drivers, the network stack and the encryption<br>are all rendered from scratch.<br>Where a routine follows another project's, it is [credited](licenses/THIRD-PARTY.txt).<br><br>[![A map of the floppy, every file in its own colour](docs/images/feature-own.png)](docs/images/floppy-map.png) |
 | **Post-quantum encryption** | Secure websites open over TLS 1.3 with post-quantum key exchange, wherever the site<br>supports it. That's Post-Quantum Cryptography on a 120 MHz CPU! And it [works](docs/design/protections.md#post-quantum-key-exchange).<br><br>[![Cloudflare's test page saying the connection is post-quantum secure](docs/images/feature-post-quantum.png)](docs/images/browzer-post-quantum.png) |
 | **JavaScript** | Web pages' scripts run in FLOPOS's own engine, [walled](docs/design/protections.md#the-wall-memory-protection) off from everything else<br>and only on the sites you allow.<br><br>[![The Mandelbrot set, drawn by a web page's script](docs/images/feature-javascript.png)](docs/images/browzer-javascript.png) |
 | **A TLM on the floppy** | [The wizard](docs/development/training-the-wizard.md) who guards the shell is a Tiny Language Model that runs on the laptop itself.<br>Type a command that doesn't exist, and he will guide you with his finite wisdom.<br><br>[![The wizard answering four questions](docs/images/feature-wizard.png)](docs/images/wizard-answers.png) |
@@ -250,7 +255,7 @@ Details in [Building](docs/development/building.md).
 
 ## Provenance
 
-Rendered from scratch against published standards and the publicly documented PC interfaces. See [References](docs/project/references.md).
+Rendered from scratch against published standards and the publicly documented PC interfaces. See [References](docs/project/references.md). The tables and routines that come from other open-source projects are listed with their licences in [THIRD-PARTY.txt](licenses/THIRD-PARTY.txt).
 
 All product names, brands and trademarks mentioned here and in the documentation (Toshiba, Satellite Pro, Sound Blaster, Pentium and the rest) are the property of their respective owners. FLOPOS is not affiliated with or endorsed by any of them.
 

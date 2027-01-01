@@ -17,7 +17,10 @@
  * stereo, two channels each through their own.  At
  * 44.1 and 48 kHz it works at half rate: the transform is half the size,
  * on the lower half of the spectrum, giving 22 or 24 kHz.  The transform is
- * in mdct.c; everything else is here, from the specification.  A new
+ * in mdct.c; everything else is here, from the specification, but for one
+ * piece: how book_build hands out the codewords follows _make_words in
+ * libvorbis's sharedbook.c (Copyright (c) 2002-2020 Xiph.org Foundation,
+ * under the BSD licence in licenses/BSD-3-Clause-libvorbis.txt).  A new
  * stream starting part way (an Icecast station changing track) starts the
  * decoder again.  Floor type 0, which no encoder has used since 2000, is
  * not read.  Ogg can also carry FLAC (most FLAC stations send it so) or
@@ -116,7 +119,8 @@ static int tree_add(Codebook *c, u32 code, int len, int entry)
 
 /* Codewords, given only their lengths: each entry in turn takes the next
  * free codeword of its length, the leftmost still open in the tree
- * (libvorbis's "marker" way of following the specification's rule). */
+ * (libvorbis's "marker" way of following the specification's rule: the
+ * two loops over marker[] are its _make_words, credited at the top). */
 static int book_build(Codebook *c, const u8 *len)
 {
     u32 marker[33];

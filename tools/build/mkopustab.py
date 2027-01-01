@@ -8,8 +8,9 @@ https://downloads.xiph.org/releases/opus/).  Only tables are taken -- the
 numbers the format fixes, which every decoder must share: the bands, the bit
 allocation, the energy probability model, the pulse cache and a few small
 ones.  BSD licence, Copyright Xiph.Org and others; see licenses/THIRD-PARTY.txt.
-No code is taken: src/apps/lib/audio/opus.c is FLOPOS's own, written from
-RFC 6716.
+This script takes no code.  The decoder itself, src/apps/lib/audio/opus.c,
+follows libopus's CELT core all the same (RFC 6716 makes libopus's source
+its normative part): its header and licenses/THIRD-PARTY.txt say which parts.
 """
 import os, re, sys
 

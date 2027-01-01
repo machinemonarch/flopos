@@ -16,8 +16,13 @@
  * are done by masking, not by branching -- so its timing gives nothing
  * away.
  *
- * Written from RFC 7748 and checked against an independent implementation
- * on random inputs, and by the `crypto` instrument on the machine itself.
+ * Where this comes from.  The curve, the ladder and the test answers are
+ * RFC 7748's.  The arithmetic follows TweetNaCl (by Bernstein, van Gastel,
+ * Janssen, Lange, Schwabe and Smetsers; public domain): its sixteen
+ * 16-bit pieces, its multiplication and carry, its inverse, and pack()
+ * below, which is its pack25519 nearly line for line.  Checked against an
+ * independent implementation on random inputs, and by the `crypto`
+ * instrument on the machine itself.
  * ===========================================================================
  */
 #include "flopos.h"

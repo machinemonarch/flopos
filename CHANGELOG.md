@@ -6,6 +6,21 @@ without it. Each version's notes are also written next to its image, as
 
 ## Unreleased
 
+### FEATURES
+
+None in this release.
+
+### BUG FIXES
+
+#### Licences
+
+- **Six files now name the code they follow.**
+- **Four more licence texts come in the zip.**
+
+### SECURITY FIXES
+
+None in this release.
+
 ## 2.0.0 — 2026-12-27
 
 ### FEATURES

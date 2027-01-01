@@ -32,10 +32,20 @@
  * as the other decoders do: the lower half of the spectrum, half-size
  * transforms, the post-filter and de-emphasis made for the lower rate.
  *
- * FLOPOS's own code, written from RFC 6716; the numbers the format fixes
- * (bands, allocation, probabilities, the pulse cache) are in gen/opustab.h,
- * from libopus.  Checked against libopus (GStreamer's opusdec) by
- * test/audiotest/codecs.py.
+ * Where this comes from.  RFC 6716's normative part is not its text but
+ * the source of libopus, printed as its Appendix A, so a decoder cannot
+ * be written apart from it.  The core here follows libopus step by step,
+ * under other names: the bit allocation (allocate; libopus's rate.c), the
+ * pulse vectors (pulse_vector, unspread; cwrs.c and vq.c), and the bands
+ * (compute_qn, theta, partition, band, band_stereo, all_bands,
+ * anti_collapse; bands.c).  The numbers the format fixes (bands,
+ * allocation, probabilities, the pulse cache) are in gen/opustab.h, from
+ * libopus as well.  libopus is Copyright 2001-2011 Xiph.Org, Skype
+ * Limited, Octasic, Jean-Marc Valin, Timothy B. Terriberry, CSIRO, Gregory
+ * Maxwell, Mark Borgerding and Erik de Castro Lopo, under the BSD licence
+ * in licenses/BSD-3-Clause-libopus.txt.  The packet reading, the half-rate
+ * mode, the mono mix and what surrounds the core were written for FLOPOS.
+ * Checked against libopus (GStreamer's opusdec) by test/audiotest/codecs.py.
  * ===========================================================================
  */
 #include "decode.h"

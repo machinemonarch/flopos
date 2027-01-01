@@ -49,9 +49,10 @@ def main():
     with open(out, "w", encoding="utf-8") as f:
         f.write("FLOPOS %s, %s\n\n" % (version, today))
         f.write("\n".join(notes) + "\n")
-        f.write("\nFLOPOS is under the MIT License. The image holds tables from the VisualOn AAC\n"
-                "encoder (Apache License 2.0), libopus and Adobe's glyph list (BSD 3-Clause):\n"
-                "their notices are in LICENSE and licenses/ in the repository.\n")
+        f.write("\nFLOPOS is under the MIT License. The image also holds tables from other\n"
+                "open-source projects, and routines that follow theirs: licenses/THIRD-PARTY.txt\n"
+                "names each one, and their notices are in licenses/, in the repository and in\n"
+                "the release's zip.\n")
 
 
 main()

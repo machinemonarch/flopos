@@ -13,8 +13,11 @@
  * away rather than believed.  The arithmetic is done in five 26-bit
  * pieces so every product fits in 64 bits.
  *
- * Written from RFC 8439 and checked against its test vectors by the
- * `crypto` instrument.
+ * Where this comes from.  ChaCha20 is written from RFC 8439.  Poly1305
+ * follows poly1305-donna, Andrew Moon's implementation, in its 32-bit
+ * form (poly1305-donna-32.h; MIT licence or public domain, as he offers), statement
+ * for statement: the same pieces, products and carries.  Both are checked
+ * against the RFC's test vectors by the `crypto` instrument.
  * ===========================================================================
  */
 #include "flopos.h"

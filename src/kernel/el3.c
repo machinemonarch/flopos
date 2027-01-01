@@ -21,6 +21,9 @@
  * published interface to the chip -- facts about a part, the same way a
  * port number is a fact.  No driver's code is here, 3Com's or anybody
  * else's; this was written from the interface and works how it works.
+ * Two of those facts come by way of a driver all the same: the media
+ * register's MEDIA_TP and MEDIA_LED (the link light's bit on 589E cards)
+ * carry the names and values that Linux's 3c589_cs driver gives them.
  *
  * Interrupts are not used.  Everything is polled, because the first thing
  * that has to be true is that the card answers at all, and an interrupt

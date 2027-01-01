@@ -15,7 +15,8 @@ To report a problem, see [SECURITY.md](../../SECURITY.md).
 
 ## Implementing Encryption
 
-The encryption is FLOPOS's own code, written from the published standards that [references.md](../project/references.md#encryption) lists.
+The encryption is written for FLOPOS from the published standards that [references.md](../project/references.md#encryption) lists.
+Two pieces of its arithmetic follow well-known public implementations, TweetNaCl for X25519 and poly1305-donna for Poly1305, and are credited there.
 The `crypto` command checks it on the laptop against published test answers, and the tests for TLS and
 certificates are described in [testing.md](../development/testing.md#testing-browzer).
 

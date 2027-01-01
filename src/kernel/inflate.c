@@ -4,7 +4,15 @@
  * The build (tools/build/mkimage.py) packs ROOM.BIN and every .APP as
  * "FLZ1", the unpacked size (32 bits), then a zlib stream: deflate (RFC
  * 1951) inside zlib's wrapper (RFC 1950), whose Adler-32 at the end is
- * checked.  Written here from those two specifications.
+ * checked.
+ *
+ * Where this comes from.  The reading of deflate's codes (need, build,
+ * decode, codes, fixed, dynamic) follows puff.c, Mark Adler's small
+ * inflate in zlib's contrib/puff, and is an altered version of it, not
+ * the original: other names, FLOPOS's memory and checks, frames drawn
+ * meanwhile, a quicker copy loop (Copyright (C) 2002-2013 Mark Adler,
+ * under the zlib licence in licenses/Zlib-puff.txt).  The wrapper and its
+ * checksum, the jumps' way back and the loading are FLOPOS's own.
  *
  * load_packed() reads the file into the top of the program's area and
  * unpacks it from the bottom up: with packed + unpacked no bigger than the
